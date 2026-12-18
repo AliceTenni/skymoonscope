@@ -389,6 +389,17 @@ impl FeeStore {
         Ok(records)
     }
 
+    /// Count persisted dead-letter records still awaiting operator recovery.
+    pub async fn get_dead_letter_record_count(&self) -> Result<i64, FeeStoreError> {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM dead_letter_fee_records",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(count)
+    }
+
     /// Delete a single persisted dead-letter record once it has been replayed.
     /// Returns `true` when a row was removed.
     pub async fn delete_dead_letter_record(&self, id: i64) -> Result<bool, FeeStoreError> {

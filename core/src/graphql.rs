@@ -18,11 +18,36 @@ use crate::simulation::{SimulationEngine, SorobanResources};
 /// The Sky Moon Scope-core GraphQL schema: query-only (no mutations/subscriptions).
 pub type SkyMoonScopeSchema = Schema<QueryRoot, EmptyMutation, EmptySubscription>;
 
+pub const DEFAULT_GRAPHQL_MAX_DEPTH: usize = 10;
+
+/// Read the maximum accepted GraphQL query depth from the environment.
+pub fn max_depth_from_env() -> usize {
+    match std::env::var("GRAPHQL_MAX_DEPTH") {
+        Ok(value) => match value.parse::<usize>() {
+            Ok(depth) if depth > 0 => depth,
+            _ => {
+                tracing::warn!(
+                    value = %value,
+                    default = DEFAULT_GRAPHQL_MAX_DEPTH,
+                    "Invalid GRAPHQL_MAX_DEPTH; using the default"
+                );
+                DEFAULT_GRAPHQL_MAX_DEPTH
+            }
+        },
+        Err(_) => DEFAULT_GRAPHQL_MAX_DEPTH,
+    }
+}
+
 /// Build the schema, wiring in the data sources resolvers read from.
-pub fn build_schema(job_queue: JobQueue, engine: SimulationEngine) -> SkyMoonScopeSchema {
+pub fn build_schema(
+    job_queue: JobQueue,
+    engine: SimulationEngine,
+    max_depth: usize,
+) -> SkyMoonScopeSchema {
     Schema::build(QueryRoot, EmptyMutation, EmptySubscription)
         .data(job_queue)
         .data(engine)
+        .limit_depth(max_depth)
         .finish()
 }
 
@@ -242,14 +267,31 @@ impl QueryRoot {
 // A dedicated `async-graphql-axum` integration isn't used here: its 7.x
 // releases require axum 0.8, while this crate is pinned to axum 0.7. The
 // handler below talks to `async-graphql` directly instead — a GraphQL
-// request/response is just JSON, so this is a thin, dependency-free bridge.
+// request/response is just JSON, so this is a thin bridge without a separate
+// async-graphql-axum integration dependency.
 
-/// `POST /graphql` — executes a GraphQL request against [`Sky Moon ScopeSchema`].
+/// `POST /graphql` — executes a GraphQL request against [`SkyMoonScopeSchema`].
 pub async fn graphql_handler(
-    axum::extract::Extension(schema): axum::extract::Extension<Sky Moon ScopeSchema>,
+    axum::extract::Extension(schema): axum::extract::Extension<SkyMoonScopeSchema>,
+    axum::extract::Extension(max_depth): axum::extract::Extension<usize>,
     axum::Json(request): axum::Json<async_graphql::Request>,
-) -> axum::Json<async_graphql::Response> {
-    axum::Json(schema.execute(request).await)
+) -> impl axum::response::IntoResponse {
+    let response = schema.execute(request).await;
+    let exceeded_depth = response
+        .errors
+        .iter()
+        .any(|error| error.message.to_ascii_lowercase().contains("too deep"));
+    if exceeded_depth {
+        let mut response = response;
+        for error in &mut response.errors {
+            if error.message.to_ascii_lowercase().contains("too deep") {
+                error.message = format!("GraphQL query exceeds the maximum depth of {max_depth}");
+            }
+        }
+        (axum::http::StatusCode::BAD_REQUEST, axum::Json(response))
+    } else {
+        (axum::http::StatusCode::OK, axum::Json(response))
+    }
 }
 
 /// `GET /graphql` — serves the GraphiQL IDE for interactive exploration.

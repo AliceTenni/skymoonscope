@@ -65,7 +65,7 @@ use axum::{
     Extension, Router,
 };
 use config::{Config, ConfigError};
-use prometheus::{Encoder, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder};
+use prometheus::{Encoder, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use simulation_service::{AnalysisResult, SimulationMetric, SimulationService};
@@ -645,10 +645,13 @@ pub(crate) struct AppMetrics {
     indexing_errors_total: IntCounterVec,
     /// Depth of background job queues, by queue name.
     job_queue_depth: prometheus::GaugeVec,
+    /// Persisted dead-letter fee records still awaiting operator recovery.
+    dead_letter_fee_records_unprocessed: IntGauge,
 }
 
 impl AppMetrics {
     fn new() -> Result<Self, prometheus::Error> {
+        // Keep metric state instance-local so separate test fixtures cannot leak gauge values.
         let registry = Registry::new();
 
         let simulation_latency_seconds = HistogramVec::new(
@@ -695,26 +698,47 @@ impl AppMetrics {
             &["host"],
         )?;
         let host_memory_usage_percent = prometheus::GaugeVec::new(
+            Opts::new(
                 "host_memory_usage_percent",
                 "Host-wide memory usage percentage (0-100) sampled by the system alarm monitor",
+            ),
+            &["host"],
+        )?;
         let process_memory_bytes = prometheus::GaugeVec::new(
+            Opts::new(
                 "process_memory_bytes",
                 "Resident memory size of the Sky Moon Scope process in bytes",
+            ),
             &["process"],
+        )?;
         let indexing_latency_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "indexing_latency_seconds",
                 "Latency of ledger indexing/collection cycles in seconds",
+            ),
             &["stage"],
+        )?;
         let events_processed_total = IntCounterVec::new(
+            Opts::new(
                 "events_processed_total",
                 "Total number of ledger events successfully processed",
+            ),
+            &["stage"],
+        )?;
         let indexing_errors_total = IntCounterVec::new(
+            Opts::new(
                 "indexing_errors_total",
                 "Total number of indexing cycle failures",
+            ),
+            &["stage"],
+        )?;
         let job_queue_depth = prometheus::GaugeVec::new(
             Opts::new("job_queue_depth", "Current depth of background job queues"),
             &["queue"],
+        )?;
+        let dead_letter_fee_records_unprocessed = IntGauge::new(
+            "dead_letter_fee_records_unprocessed",
+            "Persisted dead-letter fee records awaiting operator recovery",
         )?;
 
         registry.register(Box::new(simulation_latency_seconds.clone()))?;
@@ -728,6 +752,7 @@ impl AppMetrics {
         registry.register(Box::new(events_processed_total.clone()))?;
         registry.register(Box::new(indexing_errors_total.clone()))?;
         registry.register(Box::new(job_queue_depth.clone()))?;
+        registry.register(Box::new(dead_letter_fee_records_unprocessed.clone()))?;
 
         Ok(Self {
             registry,
@@ -742,6 +767,7 @@ impl AppMetrics {
             events_processed_total,
             indexing_errors_total,
             job_queue_depth,
+            dead_letter_fee_records_unprocessed,
         })
     }
 }
@@ -3164,8 +3190,12 @@ async fn main() {
     // ── GraphQL query layer (Issue #579) ─────────────────────────────────
     // Assembles contract execution history and token metadata in a single
     // query instead of multiple REST round-trips.
-    let graphql_schema =
-        graphql::build_schema(app_state.job_queue.clone(), app_state.engine.clone());
+    let graphql_max_depth = graphql::max_depth_from_env();
+    let graphql_schema = graphql::build_schema(
+        app_state.job_queue.clone(),
+        app_state.engine.clone(),
+        graphql_max_depth,
+    );
 
     let cors = CorsLayer::new().allow_origin(Any);
     let cors = Sky Moon Scope_core::cors::build_cors_layer(&config.cors_allowed_origins);
@@ -3251,6 +3281,7 @@ async fn main() {
             get(graphql::graphql_playground).post(graphql::graphql_handler),
         )
         .layer(Extension(graphql_schema))
+        .layer(Extension(graphql_max_depth))
         .layer(cors)
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())

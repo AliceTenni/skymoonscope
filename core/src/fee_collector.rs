@@ -509,6 +509,23 @@ impl FeeCollector {
                     break;
                 }
                 _ = interval.tick() => {
+                    match self.store.get_dead_letter_record_count().await {
+                        Ok(count) => self
+                            .metrics
+                            .dead_letter_fee_records_unprocessed
+                            .set(count),
+                        Err(error) => {
+                            tracing::error!(
+                                error = %error,
+                                "Failed to refresh unprocessed dead-letter fee record metric"
+                            );
+                            self.metrics
+                                .indexing_errors_total
+                                .with_label_values(&["fee_collector"])
+                                .inc();
+                        }
+                    }
+
                     if !self.leader_lock.try_acquire_or_renew().await {
                         tracing::debug!("not leader this cycle, skipping fee collection");
                         continue;
