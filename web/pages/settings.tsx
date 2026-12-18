@@ -217,6 +217,14 @@ export default function SettingsPage() {
     if (key === 'indexerUrl') setIndexerTest(IDLE);
   }, []);
 
+  const validateProfileField = useCallback((key: keyof NetworkEndpointProfile, value: string) => {
+    const result = validateEndpointUrl(value);
+    setProfileErrors((prev) => ({
+      ...prev,
+      [key]: result.valid ? undefined : result.error ?? undefined,
+    }));
+  }, []);
+
   /** Update the shared request timeout setting. */
   const updateTimeout = useCallback((value: number) => {
     setGlobalSettings((prev) => ({ ...prev, requestTimeoutMs: value }));
@@ -382,7 +390,14 @@ export default function SettingsPage() {
       </Head>
 
       <main className="min-h-screen bg-slate-950 text-slate-100">
-        <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 lg:px-8">
+        <form
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            handleSave();
+          }}
+        >
+          <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 lg:px-8">
           <Link
             href="/"
             className="mb-6 inline-flex items-center gap-2 text-sm text-slate-400 transition-colors hover:text-cyan-400"
@@ -455,6 +470,7 @@ export default function SettingsPage() {
               error={profileErrors.rpcUrl}
               testState={rpcTest}
               onChange={(value) => updateProfile('rpcUrl', value)}
+              onBlur={(value) => validateProfileField('rpcUrl', value)}
               onTest={testRpc}
             />
 
@@ -467,6 +483,7 @@ export default function SettingsPage() {
               error={profileErrors.indexerUrl}
               testState={indexerTest}
               onChange={(value) => updateProfile('indexerUrl', value)}
+              onBlur={(value) => validateProfileField('indexerUrl', value)}
               onTest={testIndexer}
             />
           </div>
@@ -600,8 +617,7 @@ export default function SettingsPage() {
           {/* ── Action bar ───────────────────────────────────────────────── */}
           <div className="mt-8 flex flex-wrap items-center gap-3">
             <button
-              type="button"
-              onClick={handleSave}
+              type="submit"
               className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-cyan-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/50"
             >
               <Save className="h-4 w-4" />
@@ -622,7 +638,8 @@ export default function SettingsPage() {
               </span>
             )}
           </div>
-        </div>
+          </div>
+        </form>
       </main>
     </>
   );
@@ -639,6 +656,7 @@ interface EndpointFieldProps {
   error?: string;
   testState: TestState;
   onChange: (value: string) => void;
+  onBlur: (value: string) => void;
   onTest: () => void;
 }
 
@@ -651,6 +669,7 @@ function EndpointField({
   error,
   testState,
   onChange,
+  onBlur,
   onTest,
 }: EndpointFieldProps) {
   return (
@@ -671,6 +690,7 @@ function EndpointField({
           aria-invalid={Boolean(error)}
           aria-describedby={error ? `${id}-error` : undefined}
           onChange={(e) => onChange(e.target.value)}
+          onBlur={(e) => onBlur(e.currentTarget.value)}
           className={`w-full rounded-lg border bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:outline-none focus:ring-2 ${
             error
               ? 'border-red-500/60 focus:ring-red-500/40'
