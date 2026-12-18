@@ -28,6 +28,8 @@ import {
   Percent,
 } from 'lucide-react';
 
+const RECALCULATION_DEBOUNCE_MS = 50;
+
 export interface StakingCalculatorProps {
   initialDeposit?: number;
   initialDurationMonths?: number;
@@ -61,27 +63,48 @@ export function StakingCalculator({
   const [baselineIndex, setBaselineIndex] = useState<number>(0);
   const [exportedComparison, setExportedComparison] = useState<boolean>(false);
   const [customScenarioName, setCustomScenarioName] = useState<string>('');
+  const [calculationInputs, setCalculationInputs] = useState(() => ({
+    depositAmount,
+    lockDurationMonths,
+    baseApyPercentage,
+    compoundFrequency,
+    enableTierMultiplier,
+    enableInflationAdjustment,
+    annualInflationRate,
+  }));
 
-  const results = useMemo(() => {
-    return calculateStakingYield({
-      depositAmount,
-      lockDurationMonths,
-      compoundFrequency,
-      baseApyPercentage,
-      enableTierMultiplier,
-      stakeLockWarningThreshold,
-      enableInflationAdjustment,
-      annualInflationRate,
-    });
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      setCalculationInputs({
+        depositAmount,
+        lockDurationMonths,
+        baseApyPercentage,
+        compoundFrequency,
+        enableTierMultiplier,
+        enableInflationAdjustment,
+        annualInflationRate,
+      });
+    }, RECALCULATION_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timeout);
   }, [
     depositAmount,
     lockDurationMonths,
-    compoundFrequency,
     baseApyPercentage,
+    compoundFrequency,
     enableTierMultiplier,
-    stakeLockWarningThreshold,
     enableInflationAdjustment,
     annualInflationRate,
+  ]);
+
+  const results = useMemo(() => {
+    return calculateStakingYield({
+      ...calculationInputs,
+      stakeLockWarningThreshold,
+    });
+  }, [
+    calculationInputs,
+    stakeLockWarningThreshold,
   ]);
 
   useEffect(() => {
