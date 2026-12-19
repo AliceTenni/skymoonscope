@@ -44,8 +44,12 @@ export function useInfiniteScroll({
         return;
       }
 
-      observerRef.current = new IntersectionObserver(
+      let observer: IntersectionObserver;
+      observer = new IntersectionObserver(
         (entries) => {
+          if (observerRef.current !== observer) {
+            return;
+          }
           const firstEntry = entries[0];
           if (firstEntry && firstEntry.isIntersecting && hasMore && !isLoading) {
             void onLoadMore();
@@ -54,7 +58,8 @@ export function useInfiniteScroll({
         { threshold, rootMargin },
       );
 
-      observerRef.current.observe(node);
+      observerRef.current = observer;
+      observer.observe(node);
     },
     [onLoadMore, hasMore, isLoading, threshold, rootMargin],
   );
@@ -62,8 +67,9 @@ export function useInfiniteScroll({
   useEffect(() => {
     return () => {
       if (observerRef.current) {
-        observerRef.current.disconnect();
+        const observer = observerRef.current;
         observerRef.current = null;
+        observer.disconnect();
       }
     };
   }, []);

@@ -204,12 +204,26 @@ impl SimulationBus {
 
     /// Create a new bus with an explicit channel capacity.
     ///
-    /// `capacity` is clamped to `[BUS_CAPACITY_MIN, BUS_CAPACITY_MAX]`.
+    /// `capacity` is clamped to `[BUS_CAPACITY_MIN, BUS_CAPACITY_MAX]`; a
+    /// request outside that range is logged at `warn` so an operator can see
+    /// that their configured `EVENT_BUS_CAPACITY` was adjusted. Memory per
+    /// subscriber grows linearly with the capacity, so raising it trades RAM
+    /// for fewer dropped events under load.
     /// Slow subscribers that fall more than `capacity` events behind receive
     /// [`RecvError::Lagged`] on the next receive call. Tokio's broadcast channel
     /// drops the oldest unconsumed events, keeping memory bounded per subscriber.
     pub fn with_capacity(capacity: usize) -> Arc<Self> {
         let clamped = capacity.clamp(BUS_CAPACITY_MIN, BUS_CAPACITY_MAX);
+        if clamped != capacity {
+            tracing::warn!(
+                requested = capacity,
+                applied = clamped,
+                min = BUS_CAPACITY_MIN,
+                max = BUS_CAPACITY_MAX,
+                "SimulationBus capacity clamped to the allowed range; \
+                 memory per subscriber scales with the capacity"
+            );
+        }
         let (sender, _) = broadcast::channel(clamped);
         Arc::new(Self { sender })
     }
@@ -424,7 +438,30 @@ async fn handle_socket(mut socket: WebSocket, job_id: String, state: Arc<crate::
                             skipped = n,
                             "WebSocket consumer lagged — events were skipped"
                         );
-                        // Keep going; the client just missed some progress ticks
+                        
+                        // Send explicit lagged notification to the client
+                        let lagged_event = SimulationEvent::Lagged {
+                            job_id: job_id.clone(),
+                            data: LaggedPayload { dropped: n },
+                            timestamp: Utc::now(),
+                        };
+                        
+                        let json = match serde_json::to_string(&lagged_event) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!(
+                                    job_id = %job_id,
+                                    error = %e,
+                                    "Failed to serialise Lagged event"
+                                );
+                                continue;
+                            }
+                        };
+                        
+                        if socket.send(Message::Text(json)).await.is_err() {
+                            // Client disconnected
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         // Bus was dropped — server shutting down

@@ -195,20 +195,57 @@ impl WasmInstrumenter {
         }
 
         // Build func_names: index 0..defined_func_count maps to export name or fallback
-        let func_names: Vec<String> = (0..defined_func_count)
+        let mut name_counts: HashMap<String, u32> = HashMap::new();
+        for name in export_names.values() {
+            *name_counts.entry(name.clone()).or_insert(0) += 1;
+        }
+
+        let mut func_names: Vec<String> = (0..defined_func_count)
             .map(|i| {
                 let abs_idx = import_func_count + i;
                 export_names
                     .get(&abs_idx)
-                    .cloned()
+                    .map(|name| {
+                        if name_counts.get(name).copied().unwrap_or(0) > 1 {
+                            format!("{name}[{abs_idx}]")
+                        } else {
+                            name.clone()
+                        }
+                    })
                     .unwrap_or_else(|| format!("func[{i}]"))
             })
             .collect();
 
+        // Guard against an exported name already resembling a disambiguated name,
+        // or against another export/fallback producing the same final key.
+        let mut used_names: HashMap<String, u32> = HashMap::new();
+        for i in 0..defined_func_count {
+            let abs_idx = import_func_count + i;
+            let original = func_names[i as usize].clone();
+            if used_names.contains_key(&original) {
+                let mut candidate = format!("{original}[{abs_idx}]");
+                let mut suffix = 1u32;
+                while used_names.contains_key(&candidate) {
+                    candidate = format!("{original}[{abs_idx}:{suffix}]");
+                    suffix += 1;
+                }
+                func_names[i as usize] = candidate.clone();
+                used_names.insert(candidate, abs_idx);
+            } else {
+                used_names.insert(original, abs_idx);
+            }
+        }
+
         // Build export_map: export name → absolute function index
         let export_map: HashMap<String, u32> = export_names
             .into_iter()
-            .map(|(idx, name)| (name, idx))
+            .filter_map(|(idx, _name)| {
+                let defined_idx = idx.checked_sub(import_func_count)?;
+                func_names
+                    .get(defined_idx as usize)
+                    .cloned()
+                    .map(|name| (name, idx))
+            })
             .collect();
 
         Ok(WasmInstrumenter {
@@ -245,12 +282,17 @@ impl WasmInstrumenter {
     /// read within the same WASM instance lifetime (globals reset between
     /// separate `invoke_contract` calls in the soroban test Env).
     ///
+    /// Counter globals are appended *after* every pre-existing global, so the
+    /// indices of all original globals (including any the host reads by index)
+    /// are preserved unchanged. The original global section is re-encoded
+    /// verbatim and the counters are only ever appended at the tail.
+    ///
     /// Returns the re-encoded WASM bytes.
     pub fn instrument(&self, wasm_bytes: &[u8]) -> Result<Vec<u8>, SimulationError> {
         use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
         use wasm_encoder::{
-            CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection,
-            GlobalSection, GlobalType, Instruction, Module, TypeSection, ValType,
+            CodeSection, ConstExpr, CustomSection, ExportKind, ExportSection, Function,
+            FunctionSection, GlobalSection, GlobalType, Instruction, Module, TypeSection, ValType,
         };
         use wasmparser::{Parser, Payload};
 
@@ -307,6 +349,11 @@ impl WasmInstrumenter {
                 _ => {}
             }
         }
+
+        // Counter globals are appended after all pre-existing globals, so the
+        // first injected counter lives at `existing_global_count`. This keeps
+        // every original global index untouched (no aliasing / shifting).
+        let counter_global_base = existing_global_count;
 
         // The new wrapper type index will be `existing_type_count` (appended).
         // Wrapper type: () -> i64
@@ -579,7 +626,7 @@ impl WasmInstrumenter {
                         }
 
                         let mut f = Function::new(locals);
-                        let counter_global_idx = existing_global_count + defined_func_idx;
+                        let counter_global_idx = counter_global_base + defined_func_idx;
 
                         // Prepend counter increment: global.get N; i64.const 1; i64.add; global.set N
                         f.instruction(&Instruction::GlobalGet(counter_global_idx));
@@ -607,7 +654,7 @@ impl WasmInstrumenter {
                     // Append N wrapper function bodies.
                     // Each wrapper: call original func, drop return values, read counter, encode as I64Small.
                     for i in 0..n {
-                        let counter_global_idx = existing_global_count + i;
+                        let counter_global_idx = counter_global_base + i;
                         let orig_func_idx = import_func_count + i;
                         let ret_count = func_type_indices
                             .get(i as usize)
@@ -639,11 +686,25 @@ impl WasmInstrumenter {
                 }
 
                 Payload::CustomSection(reader) => {
-                    reencoder
-                        .parse_custom_section(&mut module, reader)
-                        .map_err(|e| {
-                            SimulationError::InvalidContract(format!("Custom section error: {e}"))
-                        })?;
+                    // Custom sections may be standard (e.g. `name`, Soroban metadata)
+                    // or non-standard/arbitrary. We try re-encoding via `RoundtripReencoder`.
+                    // If parsing or re-encoding fails or panics (e.g. malformed Name subsections
+                    // or unknown custom formatting), we fall back to preserving the custom
+                    // section as raw bytes so instrumentation never fails or panics on custom sections.
+                    let reencode_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        reencoder.parse_custom_section(&mut module, reader)
+                    }));
+                    match reencode_res {
+                        Ok(Ok(())) => {}
+                        _ => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                module.section(&CustomSection {
+                                    name: reader.name().into(),
+                                    data: reader.data().into(),
+                                });
+                            }));
+                        }
+                    }
                 }
 
                 Payload::End(_) => {
@@ -675,7 +736,7 @@ impl WasmInstrumenter {
                     if !saw_code_section && n > 0 {
                         let mut codes = CodeSection::new();
                         for i in 0..n {
-                            let counter_global_idx = existing_global_count + i;
+                            let counter_global_idx = counter_global_base + i;
                             let orig_func_idx = import_func_count + i;
                             let ret_count = func_type_indices
                                 .get(i as usize)
@@ -847,6 +908,15 @@ impl CallGraph {
         let mut mermaid = String::from("graph TD\n");
         self.append_mermaid_nodes(&self.root, &mut mermaid, &mut 0);
         mermaid
+    }
+
+    /// Maximum contract-call nesting depth, with the root at depth 1.
+    pub fn max_depth(&self) -> usize {
+        fn node_depth(node: &CallNode) -> usize {
+            1 + node.children.iter().map(node_depth).max().unwrap_or(0)
+        }
+
+        node_depth(&self.root)
     }
 
     fn append_mermaid_nodes(&self, node: &CallNode, mermaid: &mut String, id_gen: &mut usize) {
@@ -1219,6 +1289,18 @@ impl SimulationEngine {
         self.local_runner.is_some()
     }
 
+    /// Get the hash of the locally loaded WASM for a contract, if available.
+    pub async fn local_wasm_hash(
+        &self,
+        contract_id: &str,
+    ) -> Result<Option<[u8; 32]>, SimulationError> {
+        let Some(runner) = &self.local_runner else {
+            return Ok(None);
+        };
+        let contract_hash = self.parse_contract_id(contract_id)?;
+        Ok(runner.wasm_hash(&contract_hash).await)
+    }
+
     /// Update the request timeout for subsequent simulation calls.
     pub fn set_timeout(&mut self, timeout: std::time::Duration) {
         self.request_timeout = timeout;
@@ -1297,9 +1379,11 @@ impl SimulationEngine {
         if let (Some(header), Some(value)) = (auth_header.as_deref(), auth_value.as_deref()) {
             req_builder = req_builder.header(header, value);
         }
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response = req_builder.send().await?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response.headers())
+            .await;
         let response: GetLedgerEntriesResponse = response
             .json()
             .await
@@ -1363,9 +1447,11 @@ impl SimulationEngine {
             },
         };
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response2 = self.client.post(&url).json(&req2).send().await?;
-        self.rpc_throttle.observe(response2.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response2.headers())
+            .await;
         let response2: GetLedgerEntriesResponse = response2
             .json()
             .await
@@ -1447,9 +1533,11 @@ impl SimulationEngine {
         if let (Some(header), Some(value)) = (auth_header.as_deref(), auth_value.as_deref()) {
             req_builder = req_builder.header(header, value);
         }
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("simulateTransaction").await;
         let response = req_builder.send().await?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("simulateTransaction", response.headers())
+            .await;
         let response: SimulateTransactionResponse = response
             .json()
             .await
@@ -2341,7 +2429,7 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("simulateTransaction").await;
         let response = tokio::time::timeout(self.request_timeout, req_builder.send())
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
@@ -2354,7 +2442,9 @@ impl SimulationEngine {
                     SimulationError::RpcRequestFailed(format!("Network error: {}", e))
                 }
             })?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("simulateTransaction", response.headers())
+            .await;
 
         if !response.status().is_success() {
             return Err(SimulationError::RpcRequestFailed(format!(
@@ -2602,12 +2692,14 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response = tokio::time::timeout(self.request_timeout, req_builder.send())
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
             .map_err(|e| SimulationError::RpcRequestFailed(format!("Network error: {}", e)))?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response.headers())
+            .await;
 
         if !response.status().is_success() {
             return Err(SimulationError::RpcRequestFailed(format!(
@@ -2634,7 +2726,9 @@ impl SimulationEngine {
         for entry in fetched_entries {
             if let Some(cache) = &self.contract_cache {
                 if let Ok(bytes) = serde_json::to_vec(&entry) {
-                    cache.set_ledger_entry(entry.key.clone(), bytes, latest_ledger);
+                    cache
+                        .set_ledger_entry(entry.key.clone(), bytes, latest_ledger)
+                        .await;
                 }
             }
 
@@ -3254,7 +3348,18 @@ pub fn profile_contract(
     }
 
     env.mock_all_auths();
-    let contract_id = env.register(&*wasm_bytes, ());
+    let register_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(&*wasm_bytes, ())
+    }));
+    let contract_id = match register_result {
+        Ok(id) => id,
+        Err(_) => {
+            return Err(SimulationError::InvalidContract(
+                "Contract registration panicked; WASM may be missing required Soroban metadata or have invalid custom sections"
+                    .to_string(),
+            ));
+        }
+    };
 
     // Build the argument list for the invocation.
     let mut sdk_args: soroban_sdk::Vec<Val> = soroban_sdk::Vec::new(&env);
@@ -3345,26 +3450,27 @@ pub fn profile_contract_with_flamegraph(
     let _enter = span.enter();
 
     // ── Attempt binary instrumentation ───────────────────────────────────────
-    let (instrumented, func_names, use_budget_fallback) = match WasmInstrumenter::new(&wasm_bytes) {
-        Ok(instrumenter) => match instrumenter.instrument(&wasm_bytes) {
-            Ok(bytes) => {
+    let (instrumented, func_names, use_budget_fallback) = match std::panic::catch_unwind(
+        std::panic::AssertUnwindSafe(|| {
+            WasmInstrumenter::new(&wasm_bytes).and_then(|instrumenter| {
                 let names = instrumenter.func_names().to_vec();
-                (bytes, names, false)
-            }
-            Err(e) => {
-                tracing::error!(
-                    wasm_size_bytes = wasm_size,
-                    error = %e,
-                    "WASM instrumentation failed; falling back to budget API"
-                );
-                (wasm_bytes.clone(), vec![], true)
-            }
-        },
-        Err(e) => {
+                instrumenter.instrument(&wasm_bytes).map(|bytes| (bytes, names))
+            })
+        }),
+    ) {
+        Ok(Ok((bytes, names))) => (bytes, names, false),
+        Ok(Err(e)) => {
             tracing::error!(
                 wasm_size_bytes = wasm_size,
                 error = %e,
                 "WASM instrumentation failed; falling back to budget API"
+            );
+            (wasm_bytes.clone(), vec![], true)
+        }
+        Err(_) => {
+            tracing::error!(
+                wasm_size_bytes = wasm_size,
+                "WASM instrumentation panicked; falling back to budget API"
             );
             (wasm_bytes.clone(), vec![], true)
         }
@@ -3401,19 +3507,38 @@ pub fn profile_contract_with_flamegraph(
     // ── Invoke via wrapper (instrumented) or original (budget fallback) ───────
     // The wrapper `sky_moon_scope_count_{i}` calls the original function and returns
     // the counter as a soroban I64Small in one invocation, so globals stay alive.
-    let (invoke_sym, use_wrapper) = if !use_budget_fallback {
+    let (invoke_sym, use_wrapper, resolved_profile_name) = if !use_budget_fallback {
         // Find the defined-function index for the requested function name
-        let wrapper_idx = func_names.iter().position(|n| n == &function_name);
+        let wrapper_idx = func_names.iter().position(|n| n == &function_name).or_else(|| {
+            func_names.iter().position(|n| {
+                match n.strip_prefix(&format!("{function_name}[")) {
+                    Some(suffix) => suffix.ends_with(']'),
+                    None => false,
+                }
+            })
+        });
         if let Some(idx) = wrapper_idx {
             let wrapper_name = format!("sky_moon_scope_count_{idx}");
-            (Symbol::new(&env, &wrapper_name), true)
+            (
+                Symbol::new(&env, &wrapper_name),
+                true,
+                func_names[idx].clone(),
+            )
         } else {
             // function_name not in defined functions — try calling it directly
             // (it may be an import or the name lookup failed)
-            (Symbol::new(&env, &function_name), false)
+            (
+                Symbol::new(&env, &function_name),
+                false,
+                function_name.clone(),
+            )
         }
     } else {
-        (Symbol::new(&env, &function_name), false)
+        (
+            Symbol::new(&env, &function_name),
+            false,
+            function_name.clone(),
+        )
     };
 
     env.cost_estimate().budget().reset_unlimited();
@@ -3459,7 +3584,7 @@ pub fn profile_contract_with_flamegraph(
             .map(|v| v.get_payload() >> 8)
             .unwrap_or(0);
         let mut map: HashMap<String, u64> = HashMap::new();
-        map.insert(function_name.clone(), count);
+        map.insert(resolved_profile_name, count);
         (map, "instrumented".to_string())
     };
 
@@ -3500,6 +3625,27 @@ pub fn profile_contract_with_flamegraph(
 mod tests {
     use super::*;
     use crate::cache::SimulationCache;
+
+    #[test]
+    fn test_call_graph_max_depth() {
+        let graph = CallGraph {
+            root: CallNode {
+                contract_id: "root".to_string(),
+                function: "invoke".to_string(),
+                children: vec![CallNode {
+                    contract_id: "child".to_string(),
+                    function: "transfer".to_string(),
+                    children: vec![CallNode {
+                        contract_id: "grandchild".to_string(),
+                        function: "authorize".to_string(),
+                        children: Vec::new(),
+                    }],
+                }],
+            },
+        };
+
+        assert_eq!(graph.max_depth(), 3);
+    }
 
     #[test]
     fn test_soroban_resources_default() {
@@ -4063,35 +4209,44 @@ mod tests {
 
         #[test]
         fn test_cache_key_is_deterministic() {
-            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &["arg1".to_string()]);
-            let k2 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &["arg1".to_string()]);
+            let k1 =
+                SimulationCache::generate_key("CONTRACT_A", "fn_x", &["arg1".to_string()], None);
+            let k2 =
+                SimulationCache::generate_key("CONTRACT_A", "fn_x", &["arg1".to_string()], None);
             assert_eq!(k1, k2);
         }
 
         #[test]
         fn test_cache_key_differs_on_contract_id() {
-            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &[]);
-            let k2 = SimulationCache::generate_key("CONTRACT_B", "fn_x", &[]);
+            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &[], None);
+            let k2 = SimulationCache::generate_key("CONTRACT_B", "fn_x", &[], None);
             assert_ne!(k1, k2);
         }
 
         #[test]
         fn test_cache_key_differs_on_function_name() {
-            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &[]);
-            let k2 = SimulationCache::generate_key("CONTRACT_A", "fn_y", &[]);
+            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &[], None);
+            let k2 = SimulationCache::generate_key("CONTRACT_A", "fn_y", &[], None);
             assert_ne!(k1, k2);
         }
 
         #[test]
         fn test_cache_key_differs_on_args() {
-            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &["1".to_string()]);
-            let k2 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &["2".to_string()]);
+            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &["1".to_string()], None);
+            let k2 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &["2".to_string()], None);
+            assert_ne!(k1, k2);
+        }
+
+        #[test]
+        fn test_cache_key_differs_on_wasm_hash() {
+            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &[], Some(&[1; 32]));
+            let k2 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &[], Some(&[2; 32]));
             assert_ne!(k1, k2);
         }
 
         #[test]
         fn test_cache_key_is_hex_sha256() {
-            let key = SimulationCache::generate_key("C", "f", &[]);
+            let key = SimulationCache::generate_key("C", "f", &[], None);
             assert_eq!(key.len(), 64);
             assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
         }
@@ -4123,7 +4278,7 @@ mod tests {
         async fn test_cache_aside_pattern() {
             let db = sled::Config::new().temporary(true).open().unwrap();
             let cache = SimulationCache::new(&db);
-            let key = SimulationCache::generate_key("CONTRACT_X", "do_thing", &[]);
+            let key = SimulationCache::generate_key("CONTRACT_X", "do_thing", &[], None);
 
             let first = cache.get(&key).await;
             assert!(first.is_none());
@@ -4140,8 +4295,8 @@ mod tests {
         async fn test_different_keys_stored_independently() {
             let db = sled::Config::new().temporary(true).open().unwrap();
             let cache = SimulationCache::new(&db);
-            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &[]);
-            let k2 = SimulationCache::generate_key("CONTRACT_B", "fn_x", &[]);
+            let k1 = SimulationCache::generate_key("CONTRACT_A", "fn_x", &[], None);
+            let k2 = SimulationCache::generate_key("CONTRACT_B", "fn_x", &[], None);
             let mut r1 = make_result();
             let mut r2 = make_result();
             r1.latest_ledger = 1;
@@ -4402,6 +4557,47 @@ mod tests {
     }
 
     #[test]
+    fn test_wasm_instrumenter_disambiguates_duplicate_export_names() {
+        use wasm_encoder::{
+            CodeSection, ExportKind, ExportSection, Function, FunctionSection, Module, TypeSection,
+        };
+
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        module.section(&types);
+
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        functions.function(0);
+        module.section(&functions);
+
+        let mut exports = ExportSection::new();
+        exports.export("transfer", ExportKind::Func, 0);
+        exports.export("transfer", ExportKind::Func, 1);
+        module.section(&exports);
+
+        let mut codes = CodeSection::new();
+        let mut first = Function::new(vec![]);
+        first.instruction(&wasm_encoder::Instruction::End);
+        codes.function(&first);
+        let mut second = Function::new(vec![]);
+        second.instruction(&wasm_encoder::Instruction::End);
+        codes.function(&second);
+        module.section(&codes);
+
+        let wasm = module.finish();
+        let instr = WasmInstrumenter::new(&wasm).expect("should parse duplicate exports");
+
+        assert_eq!(
+            instr.func_names(),
+            &["transfer[0]".to_string(), "transfer[1]".to_string()]
+        );
+        assert_eq!(instr.export_map().get("transfer[0]"), Some(&0));
+        assert_eq!(instr.export_map().get("transfer[1]"), Some(&1));
+    }
+
+    #[test]
     fn test_wasm_instrumenter_new_invalid() {
         let bad = b"not wasm at all";
         let err = WasmInstrumenter::new(bad).unwrap_err();
@@ -4436,6 +4632,127 @@ mod tests {
             }
         }
         assert!(found, "accessor export sky_moon_scope_count_0 not found");
+    }
+
+    /// Build a minimal WASM module that already defines `global_count` mutable
+    /// i64 globals (initialised to distinct constants) plus one exported
+    /// function that reads global 0.
+    fn wasm_with_existing_globals(global_count: u32) -> Vec<u8> {
+        use wasm_encoder::{
+            CodeSection, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
+            GlobalType, Instruction, Module, TypeSection, ValType,
+        };
+
+        let mut module = Module::new();
+
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I64]);
+        module.section(&types);
+
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        module.section(&functions);
+
+        let mut globals = GlobalSection::new();
+        for i in 0..global_count {
+            globals.global(
+                GlobalType {
+                    val_type: ValType::I64,
+                    mutable: true,
+                    shared: false,
+                },
+                &wasm_encoder::ConstExpr::i64_const(i as i64),
+            );
+        }
+        module.section(&globals);
+
+        let mut exports = ExportSection::new();
+        exports.export("add", ExportKind::Func, 0);
+        module.section(&exports);
+
+        let mut codes = CodeSection::new();
+        let mut f = Function::new(vec![]);
+        // Read global 0 so the original global index is actually referenced.
+        f.instruction(&Instruction::GlobalGet(0));
+        f.instruction(&Instruction::End);
+        codes.function(&f);
+        module.section(&codes);
+
+        module.finish()
+    }
+
+    /// Collect (val_type, mutable, init_i64) for every global in `wasm`.
+    fn collect_globals(wasm: &[u8]) -> Vec<(ValType, bool, Option<i64>)> {
+        use wasmparser::{Parser, Payload};
+        let mut out = Vec::new();
+        for payload in Parser::new(0).parse_all(wasm) {
+            if let Ok(Payload::GlobalSection(reader)) = payload {
+                for global in reader {
+                    let global = global.unwrap();
+                    let init = match global.init_expr.get_operators_reader().read().unwrap() {
+                        wasmparser::Operator::I64Const(v) => Some(v),
+                        _ => None,
+                    };
+                    out.push((global.ty.content_type, global.ty.mutable, init));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_wasm_instrumenter_preserves_existing_global_indices() {
+        let wasm = wasm_with_existing_globals(3);
+        let original_globals = collect_globals(&wasm);
+        assert_eq!(original_globals.len(), 3);
+
+        let instr = WasmInstrumenter::new(&wasm).unwrap();
+        let instrumented = instr.instrument(&wasm).unwrap();
+        let new_globals = collect_globals(&instrumented);
+
+        // Original globals must remain at their original indices, unchanged.
+        assert!(new_globals.len() >= original_globals.len());
+        for (idx, orig) in original_globals.iter().enumerate() {
+            assert_eq!(
+                &new_globals[idx], orig,
+                "global at index {idx} was altered by instrumentation"
+            );
+        }
+
+        // Injected counters are appended after the originals.
+        let injected = &new_globals[original_globals.len()..];
+        assert_eq!(injected.len(), instr.func_names().len());
+        for g in injected {
+            assert_eq!(g.0, ValType::I64);
+            assert!(g.1, "counter globals must be mutable");
+            assert_eq!(g.2, Some(0), "counter globals must init to 0");
+        }
+    }
+
+    #[test]
+    fn test_wasm_instrumenter_existing_globals_still_execute() {
+        use soroban_sdk::testutils::Ledger;
+        use soroban_sdk::{Env, Symbol, Val};
+
+        let wasm = wasm_with_existing_globals(2);
+        let instr = WasmInstrumenter::new(&wasm).unwrap();
+        let instrumented = instr.instrument(&wasm).unwrap();
+
+        let env = Env::default();
+        env.ledger().set_protocol_version(22);
+        env.mock_all_auths();
+        let contract_id = env.register(&*instrumented, ());
+        env.cost_estimate().budget().reset_unlimited();
+
+        // The wrapper calls the original function, which reads global 0.
+        let wrapper_sym = Symbol::new(&env, "sky_moon_scope_count_0");
+        let empty_args: soroban_sdk::Vec<Val> = soroban_sdk::Vec::new(&env);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            env.invoke_contract::<Val>(&contract_id, &wrapper_sym, empty_args)
+        }));
+        assert!(result.is_ok(), "wrapper should succeed with existing globals");
+        let count = result.unwrap().get_payload() >> 8;
+        assert!(count > 0, "counter should be > 0, got {count}");
     }
 
     // ── FlamegraphBuilder unit tests ──────────────────────────────────────────
@@ -4650,6 +4967,130 @@ mod tests {
         let parsed_legacy = extract_soroban_budget_from_logs(legacy_logs);
         assert_eq!(parsed_legacy.cpu_instructions, 500000);
         assert_eq!(parsed_legacy.memory_bytes, 250000);
+    }
+
+    fn soroban_wasm_with_custom_sections() -> Vec<u8> {
+        use soroban_sdk::xdr::{Limits, ScEnvMetaEntry, ScEnvMetaEntryInterfaceVersion, WriteXdr};
+        use wasm_encoder::{
+            CodeSection, CustomSection, ExportKind, ExportSection, Function, FunctionSection,
+            Module, TypeSection, ValType,
+        };
+
+        let meta_entry =
+            ScEnvMetaEntry::ScEnvMetaKindInterfaceVersion(ScEnvMetaEntryInterfaceVersion {
+                protocol: 22,
+                pre_release: 0,
+            });
+        let meta_bytes = meta_entry
+            .to_xdr(Limits::none())
+            .expect("XDR encode failed");
+
+        let mut module = Module::new();
+
+        // 1. Custom section before Type section
+        module.section(&CustomSection {
+            name: "contractenvmetav0".into(),
+            data: meta_bytes.as_slice().into(),
+        });
+
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I64]);
+        module.section(&types);
+
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        module.section(&functions);
+
+        let mut exports = ExportSection::new();
+        exports.export("add", ExportKind::Func, 0);
+        module.section(&exports);
+
+        // 2. Custom section between Export and Code sections
+        module.section(&CustomSection {
+            name: "custom_between_export_and_code".into(),
+            data: b"intermediate-data".as_slice().into(),
+        });
+
+        let mut codes = CodeSection::new();
+        let mut f = Function::new(vec![]);
+        f.instruction(&wasm_encoder::Instruction::I64Const(2));
+        f.instruction(&wasm_encoder::Instruction::End);
+        codes.function(&f);
+        module.section(&codes);
+
+        // 3. Custom sections after Code section
+        module.section(&CustomSection {
+            name: "contractmetav0".into(),
+            data: b"\x00\x00\x00\x00".as_slice().into(),
+        });
+        module.section(&CustomSection {
+            name: "custom_tail_payload".into(),
+            data: b"tail-data".as_slice().into(),
+        });
+
+        module.finish()
+    }
+
+    #[test]
+    fn test_wasm_instrumenter_custom_sections_preserved() {
+        let wasm = soroban_wasm_with_custom_sections();
+        let instr = WasmInstrumenter::new(&wasm).expect("instrumenter creation should succeed");
+        let instrumented = instr.instrument(&wasm).expect("instrumentation should succeed");
+        assert!(instrumented.len() > wasm.len());
+
+        // Verify custom sections are present in instrumented binary
+        use wasmparser::{Parser, Payload};
+        let mut custom_names = Vec::new();
+        for payload in Parser::new(0).parse_all(&instrumented) {
+            if let Ok(Payload::CustomSection(reader)) = payload {
+                custom_names.push(reader.name().to_string());
+            }
+        }
+        assert!(custom_names.contains(&"contractenvmetav0".to_string()));
+        assert!(custom_names.contains(&"custom_between_export_and_code".to_string()));
+        assert!(custom_names.contains(&"contractmetav0".to_string()));
+        assert!(custom_names.contains(&"custom_tail_payload".to_string()));
+    }
+
+    #[test]
+    fn test_wasm_instrumenter_malformed_custom_section_does_not_panic() {
+        use wasm_encoder::{CustomSection, Module};
+        let mut wasm = minimal_wasm();
+        // Append a custom section with arbitrary / non-standard name subsection bytes
+        let mut module = Module::new();
+        module.section(&CustomSection {
+            name: "name".into(),
+            data: b"\xff\xff\xff\xff".as_slice().into(),
+        });
+        let custom_bytes = module.finish();
+        wasm.extend_from_slice(&custom_bytes[8..]); // append section to valid wasm
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(instr) = WasmInstrumenter::new(&wasm) {
+                let _ = instr.instrument(&wasm);
+            }
+        }));
+        assert!(result.is_ok(), "instrumentation should never panic on custom sections");
+    }
+
+    #[test]
+    fn test_profile_contract_with_flamegraph_custom_sections_succeeds() {
+        let wasm = soroban_wasm_with_custom_sections();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            profile_contract_with_flamegraph(wasm, "add".to_string(), vec![])
+        }));
+        assert!(result.is_ok(), "profiling must not panic when WASM contains custom sections");
+        let (resources, profile) = result.unwrap().expect("profiling should succeed");
+        assert!(resources.cpu_instructions > 0);
+        assert!(!profile.per_function.is_empty());
+    }
+
+    #[test]
+    fn test_profile_contract_registration_panic_is_handled() {
+        // Corrupt WASM that fails registration
+        let bad_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let res = profile_contract(bad_wasm, "foo".to_string(), vec![], None, None);
+        assert!(res.is_err(), "should return error rather than panicking");
     }
 }
 

@@ -10,8 +10,9 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-soroban-sdk = { version = "22.0.0", features = ["testutils"] }
-soroban-env-host = { version = "22", features = ["testutils"] }
+async-graphql = "7"
+soroban-sdk = { version = "22.0.0" }
+soroban-env-host = { version = "22" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 serde = { version = "1.0", features = ["derive"] }
@@ -41,7 +42,7 @@ base64 = "0.22"
 hex = "0.4"
 stellar-strkey = "0.0.9"
 jsonwebtoken = "9"
-ed25519-dalek = "=2.1.1"
+ed25519-dalek = "=2.2.0"
 rand = "0.8"
 moka = { version = "0.12", features = ["future", "sync"] }
 sled = "0.34"
@@ -58,6 +59,7 @@ rayon = "1.8"
 # and RAM utilisation for the local process. Default features include
 # everything we need: `system`, `process`, and the CPU usage diff.
 sysinfo = "0.32"
+nanoid = "0.4"
 # gRPC event streaming (Issue #583)
 #
 # The `tls` feature pulls in rustls so the gRPC server can terminate TLS and

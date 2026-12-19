@@ -40,22 +40,23 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use rustls_pemfile::certs as read_cert_chain;
-use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::{Stream, StreamExt};
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::Stream;
 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status};
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::ws::{SimulationBus, SimulationEvent};
 
 // Include the tonic-generated code from the compiled proto.
 pub mod proto {
-    tonic::include_proto!("Sky Moon Scope.events.v1");
+    tonic::include_proto!("soroscope.events.v1");
 }
 
 use proto::event_stream_service_server::EventStreamService;
@@ -64,16 +65,53 @@ use proto::{ContractEvent, StreamContractEventsRequest};
 
 // ── Service implementation ────────────────────────────────────────────────────
 
+/// Default maximum number of concurrently connected gRPC streaming clients.
+///
+/// Each connection holds a broadcast receiver and a background Tokio task.
+/// Without a limit a burst of connections exhausts file descriptors and task
+/// memory (issue #579).  Operators can override this via
+/// [`EventStreamServiceImpl::with_max_clients`].
+pub const DEFAULT_MAX_GRPC_CLIENTS: usize = 1_000;
+
+/// Maximum number of translated events buffered per gRPC connection before the
+/// connection is treated as an overloaded (slow) consumer and disconnected.
+///
+/// Each connection decouples its shared broadcast subscription from the
+/// outbound gRPC stream with a queue of this size.  Once a consumer lets the
+/// queue fill, the producer stops pulling from the bus and the stream is closed
+/// with an explicit overload status — a slow consumer can therefore never stall
+/// the broadcast channel for other subscribers (Issue #066).
+pub const GRPC_STREAM_QUEUE_CAPACITY: usize = 512;
+
 /// gRPC service implementation.  Holds a reference to the shared
 /// [`SimulationBus`] so it can fan out events to every connected gRPC client.
 pub struct EventStreamServiceImpl {
     bus: Arc<SimulationBus>,
+    /// Live count of connected streaming clients.
+    connected_clients: Arc<AtomicUsize>,
+    /// Maximum number of clients allowed to stream concurrently.
+    max_clients: usize,
 }
 
 impl EventStreamServiceImpl {
     /// Create a new service instance backed by the given bus.
     pub fn new(bus: Arc<SimulationBus>) -> Self {
-        Self { bus }
+        Self {
+            bus,
+            connected_clients: Arc::new(AtomicUsize::new(0)),
+            max_clients: DEFAULT_MAX_GRPC_CLIENTS,
+        }
+    }
+
+    /// Override the maximum number of concurrently connected streaming clients.
+    pub fn with_max_clients(mut self, max_clients: usize) -> Self {
+        self.max_clients = max_clients.max(1);
+        self
+    }
+
+    /// Current number of connected streaming clients.
+    pub fn connected_clients(&self) -> usize {
+        self.connected_clients.load(Ordering::Relaxed)
     }
 }
 
@@ -89,10 +127,34 @@ impl EventStreamService for EventStreamServiceImpl {
     /// The server subscribes to the internal broadcast bus and translates each
     /// [`SimulationEvent::Completed`] into a [`ContractEvent`].  The stream
     /// remains open until the client disconnects or the server shuts down.
+    ///
+    /// Returns `RESOURCE_EXHAUSTED` when the number of connected clients
+    /// already equals `max_clients` (default 1 000).  This prevents file
+    /// descriptor and task exhaustion under a burst of connections (issue #579).
+    ///
+    /// Each connection buffers translated events in a bounded queue
+    /// ([`GRPC_STREAM_QUEUE_CAPACITY`]).  If a slow consumer lets that queue
+    /// overflow, the stream terminates with a `RESOURCE_EXHAUSTED` overload
+    /// status instead of stalling the shared broadcast channel (Issue #066).
     async fn stream_contract_events(
         &self,
         request: Request<StreamContractEventsRequest>,
     ) -> Result<Response<Self::StreamContractEventsStream>, Status> {
+        // Enforce the client limit before subscribing to the bus.
+        // fetch_add is used rather than compare-and-swap so the counter
+        // accurately reflects the peak even under races; the check below
+        // corrects any over-admission and decrements back.
+        let previous = self
+            .connected_clients
+            .fetch_add(1, Ordering::Relaxed);
+        if previous >= self.max_clients {
+            self.connected_clients.fetch_sub(1, Ordering::Relaxed);
+            return Err(Status::resource_exhausted(format!(
+                "maximum connected clients ({}) reached; try again later",
+                self.max_clients,
+            )));
+        }
+
         let params = request.into_inner();
         let contract_id_filter = params.contract_id.clone();
         let event_types_filter: Vec<String> = params
@@ -106,31 +168,172 @@ impl EventStreamService for EventStreamServiceImpl {
             contract_id = %contract_id_filter,
             start_ledger = params.start_ledger,
             event_types = ?event_types_filter,
+            connected_clients = previous + 1,
+            max_clients = self.max_clients,
             "gRPC client connected to EventStreamService"
         );
 
-        let receiver = self.bus.subscribe();
-        let bus_stream = BroadcastStream::new(receiver);
+        let mut receiver = self.bus.subscribe();
+
+        // Decouple the shared broadcast subscription from the outbound gRPC
+        // stream with a per-connection bounded queue (Issue #066).  A background
+        // task drains the broadcast receiver into the queue; the response stream
+        // reads from the queue.  When a slow consumer lets the queue fill, the
+        // task flags the connection as overloaded and stops pulling from the bus
+        // rather than stalling the broadcast channel; the stream then surfaces an
+        // explicit overload status and closes.
+        let (tx, rx) = mpsc::channel::<ContractEvent>(GRPC_STREAM_QUEUE_CAPACITY);
+        let overloaded = Arc::new(AtomicBool::new(false));
 
         let contract_filter = contract_id_filter.clone();
-        let output = bus_stream
-            // Drop lagged-error items — slow gRPC consumers skip missed events
-            // rather than crashing the stream.
-            .filter_map(move |item| {
-                let cf = contract_filter.clone();
-                let etf = event_types_filter.clone();
-                match item {
-                    Err(_lagged) => {
-                        tracing::warn!("gRPC stream lagged; some events were dropped");
-                        None
+        let overload_flag = Arc::clone(&overloaded);
+        tokio::spawn(async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(traced_msg) => {
+                        if let Some(event) =
+                            translate_event(traced_msg.payload, &contract_filter, &event_types_filter)
+                        {
+                            match tx.try_send(event) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    // Slow consumer: signal overload and stop
+                                    // feeding this connection so the broadcast
+                                    // channel is never blocked.
+                                    overload_flag.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                                // Consumer already disconnected; nothing to do.
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
                     }
-                    Ok(traced_msg) => translate_event(traced_msg.payload, &cf, &etf),
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped = skipped,
+                            "gRPC stream lagged; some events were dropped"
+                        );
+                        // Send explicit lagged notification to the client before closing
+                        if let Some(lagged_event) = translate_lagged_event(skipped) {
+                            if let Err(e) = tx.try_send(lagged_event) {
+                                tracing::error!(
+                                    error = ?e,
+                                    "failed to send lagged event to gRPC stream"
+                                );
+                            }
+                        }
+                        // After notifying about the lag, stop consuming from the bus
+                        // so the stream can close gracefully
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            })
-            .map(Ok);
+            }
+        });
 
-        Ok(Response::new(Box::pin(output)))
+        // Clone the counter so the stream task can decrement it on drop.
+        let client_counter = Arc::clone(&self.connected_clients);
+
+        // Wrap the stream so the client counter is decremented when the stream
+        // is dropped (i.e. the client disconnects or the server shuts down).
+        let guarded = ClientCountGuard {
+            inner: Box::pin(BoundedEventStream {
+                rx,
+                overloaded,
+                finished: false,
+            }),
+            counter: client_counter,
+        };
+
+        Ok(Response::new(Box::pin(guarded)))
     }
+}
+
+// ── Client-count guard stream ─────────────────────────────────────────────────
+
+/// Wraps an event stream and decrements the connected-client counter when the
+/// stream is dropped.
+struct ClientCountGuard {
+    inner: Pin<Box<dyn Stream<Item = Result<ContractEvent, Status>> + Send + 'static>>,
+    counter: Arc<AtomicUsize>,
+}
+
+impl Stream for ClientCountGuard {
+    type Item = Result<ContractEvent, Status>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for ClientCountGuard {
+    fn drop(&mut self) {
+        // Saturating so a logic error cannot wrap the counter below zero.
+        let prev = self.counter.fetch_sub(1, Ordering::Relaxed);
+        if prev == 0 {
+            // Guard against wrapping; restore to 0.
+            self.counter.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// ── Bounded per-connection queue stream ───────────────────────────────────────
+
+/// Stream that drains the per-connection bounded event queue.
+///
+/// The matching producer task pulls from the shared [`SimulationBus`] broadcast
+/// channel into this queue.  When the queue overflows because the consumer is
+/// too slow, the producer flags the connection and stops consuming, and this
+/// stream ends with an explicit overload [`Status`] instead of closing
+/// silently.  This keeps a slow consumer from stalling the broadcast channel for
+/// other subscribers (Issue #066).
+struct BoundedEventStream {
+    /// Receives translated events from the per-connection producer task.
+    rx: mpsc::Receiver<ContractEvent>,
+    /// Set by the producer task when the queue overflowed.
+    overloaded: Arc<AtomicBool>,
+    /// Whether the terminal item (error or clean end) has been emitted.
+    finished: bool,
+}
+
+impl Stream for BoundedEventStream {
+    type Item = Result<ContractEvent, Status>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        // `BoundedEventStream` is `Unpin` (all fields are `Unpin`).
+        let this = self.get_mut();
+        if this.finished {
+            return std::task::Poll::Ready(None);
+        }
+        match this.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(event)) => std::task::Poll::Ready(Some(Ok(event))),
+            std::task::Poll::Ready(None) => {
+                this.finished = true;
+                if this.overloaded.load(Ordering::SeqCst) {
+                    // Explicit overload signal for the slow consumer before the
+                    // stream closes.
+                    std::task::Poll::Ready(Some(Err(consumer_overloaded_status())))
+                } else {
+                    std::task::Poll::Ready(None)
+                }
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// Status returned to a slow consumer whose per-connection queue overflowed.
+fn consumer_overloaded_status() -> Status {
+    Status::resource_exhausted(format!(
+        "consumer too slow: outbound event queue ({} events) overflowed; stream closed",
+        GRPC_STREAM_QUEUE_CAPACITY
+    ))
 }
 
 // ── Translation helpers ───────────────────────────────────────────────────────
@@ -195,6 +398,23 @@ fn translate_event(
         event_type,
         topics_json,
         value_json,
+        tx_hash: String::new(),
+    })
+}
+
+/// Create a lagged notification event for gRPC clients.
+///
+/// When the broadcast channel drops messages due to a slow subscriber,
+/// we synthesize a special `ContractEvent` with a reserved event type
+/// to notify the client about the dropped message count.
+fn translate_lagged_event(dropped: u64) -> Option<ContractEvent> {
+    Some(ContractEvent {
+        ledger_sequence: 0,
+        ledger_close_time: chrono::Utc::now().timestamp(),
+        contract_id: String::new(), // no contract associated with this meta-event
+        event_type: "lagged".to_string(),
+        topics_json: "[]".to_string(),
+        value_json: serde_json::json!({ "dropped": dropped }).to_string(),
         tx_hash: String::new(),
     })
 }
@@ -310,9 +530,120 @@ fn load_cert_chain(path: &str) -> io::Result<String> {
     Ok(chain)
 }
 
+/// Validate the loaded certificate chain (Issue #016).
+///
+/// Rejects the configuration when:
+///
+/// * the leaf certificate's `not_after` field is in the past (expired), or
+/// * the issuer chain is incomplete — i.e. the leaf is not signed by the next
+///   certificate up, and so on, until a self-signed root is reached.
+///
+/// `certs` must be in file order (leaf first, root last), matching what
+/// [`load_cert_chain`] produces.
+fn validate_cert_chain(certs: &[Vec<u8>]) -> io::Result<()> {
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "certificate chain is empty",
+        ));
+    }
+
+    // Parse every certificate up front so we can inspect validity and issuers.
+    let mut parsed: Vec<X509Certificate<'_>> = Vec::with_capacity(certs.len());
+    for (idx, der) in certs.iter().enumerate() {
+        let (_, cert) = X509Certificate::from_der(der).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to parse certificate at chain index {idx}: {e}"),
+            )
+        })?;
+        parsed.push(cert);
+    }
+
+    // 1. Expiry check on the leaf certificate.
+    let leaf = &parsed[0];
+    let now = chrono::Utc::now().timestamp();
+    let not_after = leaf.validity().not_after.timestamp();
+    if not_after < now {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "leaf certificate expired at {} (now {})",
+                leaf.validity().not_after,
+                chrono::Utc::now()
+            ),
+        ));
+    }
+    let not_before = leaf.validity().not_before.timestamp();
+    if not_before > now {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "leaf certificate is not yet valid (not_before {})",
+                leaf.validity().not_before
+            ),
+        ));
+    }
+
+    // 2. Chain completeness: each certificate must be issued by the next one
+    //    up, ending at a self-signed root.
+    for idx in 0..parsed.len() {
+        let cert = &parsed[idx];
+        let is_self_signed = cert.subject() == cert.issuer();
+        if is_self_signed {
+            // A self-signed certificate is only acceptable as the final root.
+            if idx != parsed.len() - 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "certificate at chain index {idx} is self-signed but is not the last \
+                         certificate in the chain; the issuer chain is incomplete"
+                    ),
+                ));
+            }
+            break;
+        }
+
+        // Non-root certificates must be followed by their issuer.
+        let Some(issuer) = parsed.get(idx + 1) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "certificate at chain index {idx} (subject '{}') has no issuer in the \
+                     chain; the issuer chain is incomplete",
+                    cert.subject()
+                ),
+            ));
+        };
+        if cert.issuer() != issuer.subject() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "certificate at chain index {idx} (subject '{}') is not issued by the next \
+                     certificate in the chain (issuer '{}', next subject '{}'); the issuer \
+                     chain is incomplete",
+                    cert.subject(),
+                    cert.issuer(),
+                    issuer.subject()
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Load the Tonic server [`Identity`] (full certificate chain + private key).
 fn load_identity(tls: &TlsConfig) -> io::Result<Identity> {
     let cert_chain = load_cert_chain(&tls.cert_chain)?;
+
+    // Re-parse the normalised chain so we can validate it before handing it to
+    // rustls (Issue #016). `load_cert_chain` already guarantees at least one
+    // well-formed CERTIFICATE block.
+    let mut reader = BufReader::new(cert_chain.as_bytes());
+    let certs = read_cert_chain(&mut reader).collect::<io::Result<Vec<_>>>()?;
+    validate_cert_chain(&certs)?;
+
     let key = fs::read_to_string(&tls.private_key).map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -635,6 +966,125 @@ mod tests {
             loaded.matches("END CERTIFICATE").count(),
             2,
             "expected both certificate terminators to be preserved"
+        );
+    }
+
+    // ── Certificate chain validation (Issue #016) ─────────────────────────
+
+    /// Issue a leaf certificate signed by `ca` that expired in the past.
+    fn make_expired_leaf(ca: &RcCert, ca_key: &KeyPair) -> (RcCert, KeyPair) {
+        let mut params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("leaf params");
+        params.is_ca = IsCa::NoCa;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "localhost".to_string());
+        params.distinguished_name = dn;
+        // Valid from 2020-01-01 to 2020-02-01 — firmly in the past.
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(1_577_836_800)
+            .expect("not_before");
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(1_580_515_200)
+            .expect("not_after");
+        let key = KeyPair::generate().expect("generate leaf key");
+        let cert = params
+            .signed_by(&key, ca, ca_key)
+            .expect("sign expired leaf with ca");
+        (cert, key)
+    }
+
+    fn der_of(cert: &RcCert) -> Vec<u8> {
+        cert.der().as_ref().to_vec()
+    }
+
+    #[test]
+    fn validate_cert_chain_accepts_valid_chain() {
+        let (ca, ca_key) = make_test_ca();
+        let (leaf, _leaf_key) = make_test_leaf(&ca, &ca_key);
+        let chain = vec![der_of(&leaf), der_of(&ca)];
+        validate_cert_chain(&chain).expect("valid chain must be accepted");
+    }
+
+    #[test]
+    fn validate_cert_chain_rejects_expired_leaf() {
+        let (ca, ca_key) = make_test_ca();
+        let (leaf, _leaf_key) = make_expired_leaf(&ca, &ca_key);
+        let chain = vec![der_of(&leaf), der_of(&ca)];
+        let err = validate_cert_chain(&chain).expect_err("expired leaf must be rejected");
+        assert!(
+            err.to_string().contains("expired"),
+            "error should mention expiry, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_cert_chain_rejects_self_signed_leaf() {
+        // A self-signed leaf (not a CA) presented as the only certificate.
+        let mut params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("leaf params");
+        params.is_ca = IsCa::NoCa;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "localhost".to_string());
+        params.distinguished_name = dn;
+        let key = KeyPair::generate().expect("generate key");
+        let leaf = params.self_signed(&key).expect("self-sign leaf");
+        let chain = vec![der_of(&leaf)];
+        let err =
+            validate_cert_chain(&chain).expect_err("self-signed leaf must be rejected");
+        assert!(
+            err.to_string().contains("incomplete"),
+            "error should mention incomplete chain, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_cert_chain_rejects_incomplete_chain() {
+        // Leaf only, issued by a CA that is not present in the chain.
+        let (ca, ca_key) = make_test_ca();
+        let (leaf, _leaf_key) = make_test_leaf(&ca, &ca_key);
+        let chain = vec![der_of(&leaf)];
+        let err = validate_cert_chain(&chain)
+            .expect_err("leaf without its issuer must be rejected");
+        assert!(
+            err.to_string().contains("incomplete"),
+            "error should mention incomplete chain, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_cert_chain_rejects_mismatched_issuer() {
+        // Leaf signed by CA A, but chain presents unrelated CA B.
+        let (ca_a, ca_a_key) = make_test_ca();
+        let (leaf, _leaf_key) = make_test_leaf(&ca_a, &ca_a_key);
+        let (ca_b, _ca_b_key) = make_test_ca();
+        let chain = vec![der_of(&leaf), der_of(&ca_b)];
+        let err = validate_cert_chain(&chain)
+            .expect_err("mismatched issuer must be rejected");
+        assert!(
+            err.to_string().contains("incomplete"),
+            "error should mention incomplete chain, got: {err}"
+        );
+    }
+
+    #[test]
+    fn build_server_tls_rejects_expired_chain() {
+        let (ca, ca_key) = make_test_ca();
+        let (leaf, leaf_key) = make_expired_leaf(&ca, &ca_key);
+        let chain_pem = format!("{}\n{}", leaf.pem(), ca.pem());
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cert_path = dir.path().join("chain.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, chain_pem).expect("write chain");
+        std::fs::write(&key_path, leaf_key.serialize_pem()).expect("write key");
+
+        let tls = TlsConfig {
+            cert_chain: cert_path.display().to_string(),
+            private_key: key_path.display().to_string(),
+            ca_cert: None,
+        };
+        let err = build_server_tls(&tls).expect_err("expired chain must be rejected");
+        assert!(
+            err.to_string().contains("expired"),
+            "error should mention expiry, got: {err}"
         );
     }
 }

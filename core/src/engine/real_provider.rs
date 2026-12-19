@@ -43,7 +43,7 @@ impl SimulationProvider for RealRpcProvider {
             }
         });
 
-        self.throttle.wait().await;
+        self.throttle.wait("simulateTransaction").await;
         let response = tokio::time::timeout(
             self.timeout,
             self.client.post(&self.rpc_url).json(&request).send(),
@@ -51,7 +51,9 @@ impl SimulationProvider for RealRpcProvider {
         .await
         .map_err(|_| ProviderError::NodeTimeout)?
         .map_err(|e| ProviderError::NetworkError(e.to_string()))?;
-        self.throttle.observe(response.headers()).await;
+        self.throttle
+            .observe("simulateTransaction", response.headers())
+            .await;
 
         if !response.status().is_success() {
             return Err(ProviderError::RpcRequestFailed(format!(
@@ -113,7 +115,7 @@ impl SimulationProvider for RealRpcProvider {
             }
         });
 
-        self.throttle.wait().await;
+        self.throttle.wait("getLedgerEntries").await;
         let response = tokio::time::timeout(
             self.timeout,
             self.client.post(&self.rpc_url).json(&request).send(),
@@ -121,7 +123,9 @@ impl SimulationProvider for RealRpcProvider {
         .await
         .map_err(|_| ProviderError::NodeTimeout)?
         .map_err(|e| ProviderError::NetworkError(e.to_string()))?;
-        self.throttle.observe(response.headers()).await;
+        self.throttle
+            .observe("getLedgerEntries", response.headers())
+            .await;
 
         #[derive(serde::Deserialize)]
         struct RpcResponse {

@@ -2,11 +2,13 @@
 
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Download, Loader2 } from 'lucide-react';
+import { debugError } from '../lib/debugUtils';
 import {
   buildMetrics,
   overallPercent,
   formatValue,
   formatPercent,
+  sanitizeResources,
   type NutritionMetric,
   type NutritionResources,
   type NutritionSeverity,
@@ -70,17 +72,23 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
   const [expanded, setExpanded] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportPdfError, setExportPdfError] = useState<string | null>(null);
 
   const metrics = useMemo(
     () =>
       buildMetrics(
-        {
+        // sanitizeResources clamps every field to ≥ 0, so a negative RAM
+        // delta from the backend (which can occur when the process frees
+        // memory between repeated simulation runs) never produces a negative
+        // bar or percentage in the label.
+        sanitizeResources({
           cpu_instructions,
           ram_bytes,
           ledger_read_bytes,
           ledger_write_bytes,
           transaction_size_bytes,
-        },
+        }),
         limits,
       ),
     [
@@ -94,6 +102,7 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
   );
 
   const peak = overallPercent(metrics);
+  const noResourcesConsumed = metrics.every((metric) => metric.value === 0);
   const peakSeverity = metrics.reduce<NutritionSeverity>(
     (worst, m) => (m.percent >= peak ? m.severity : worst),
     'low',
@@ -126,12 +135,37 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
       document.body.removeChild(link);
     } catch (error) {
       // A failed export must never take the label down with it.
-      console.error('Nutrition label PNG export failed:', error);
+      debugError('Nutrition label PNG export failed:', error);
       setExportError('Could not export the label as a PNG.');
     } finally {
       setExporting(false);
     }
   }, [functionName]);
+
+  /**
+   * Export the label as a PDF. `pdfExport` is imported lazily so it stays
+   * out of the initial bundle — the label renders fine without it.
+   */
+  const handleExportPdf = useCallback(async () => {
+    setExportingPdf(true);
+    setExportPdfError(null);
+
+    try {
+      const { buildPdfBytes, downloadPdf } = await import('../lib/pdfExport');
+      const bytes = buildPdfBytes(metrics, {
+        functionName: functionName || 'transaction',
+        costStroops: cost_stroops,
+        generatedAt: new Date().toISOString(),
+      });
+      const filename = `sky-moon-scope-nutrition-${functionName || 'transaction'}-${Date.now()}.pdf`;
+      downloadPdf(bytes, filename);
+    } catch (error) {
+      console.error('Nutrition label PDF export failed:', error);
+      setExportPdfError('Could not export the label as a PDF.');
+    } finally {
+      setExportingPdf(false);
+    }
+  }, [metrics, functionName, cost_stroops]);
 
   return (
     <div className="flex flex-col gap-2">
@@ -146,6 +180,15 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
         <div className="border-b border-[var(--text-primary)] pb-1 mt-1 text-xs text-[var(--text-secondary)]">
           1 transaction{functionName ? ` (${functionName})` : ''}
         </div>
+
+        {noResourcesConsumed && (
+          <p
+            role="status"
+            className="mt-2 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-1.5 text-xs text-cyan-700"
+          >
+            No resources consumed — this may indicate an empty or no-op contract.
+          </p>
+        )}
 
         {/* Headline figure */}
         <div className="border-b-8 border-[var(--text-primary)] py-1 flex items-end justify-between">
@@ -283,17 +326,37 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
         </p>
       </div>
 
-      {/* Export control, kept outside the captured area */}
+      {/* Export controls, kept outside the captured area */}
       <div className="flex items-center justify-end gap-2">
         {exportError && (
           <span role="alert" className="text-xs text-[#cf222e]">
             {exportError}
           </span>
         )}
+        {exportPdfError && (
+          <span role="alert" className="text-xs text-[#cf222e]">
+            {exportPdfError}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={handleExportPdf}
+          disabled={exportingPdf}
+          aria-label="Export as PDF"
+          className="inline-flex items-center gap-1.5 rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-card)] disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {exportingPdf ? (
+            <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+          ) : (
+            <Download size={14} aria-hidden="true" />
+          )}
+          {exportingPdf ? 'Exporting...' : 'Export PDF'}
+        </button>
         <button
           type="button"
           onClick={handleExport}
           disabled={exporting}
+          aria-label="Export as PNG"
           className="inline-flex items-center gap-1.5 rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-card)] disabled:cursor-not-allowed disabled:opacity-60"
         >
           {exporting ? (
