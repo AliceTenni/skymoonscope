@@ -1379,9 +1379,11 @@ impl SimulationEngine {
         if let (Some(header), Some(value)) = (auth_header.as_deref(), auth_value.as_deref()) {
             req_builder = req_builder.header(header, value);
         }
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response = req_builder.send().await?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response.headers())
+            .await;
         let response: GetLedgerEntriesResponse = response
             .json()
             .await
@@ -1445,9 +1447,11 @@ impl SimulationEngine {
             },
         };
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response2 = self.client.post(&url).json(&req2).send().await?;
-        self.rpc_throttle.observe(response2.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response2.headers())
+            .await;
         let response2: GetLedgerEntriesResponse = response2
             .json()
             .await
@@ -1529,9 +1533,11 @@ impl SimulationEngine {
         if let (Some(header), Some(value)) = (auth_header.as_deref(), auth_value.as_deref()) {
             req_builder = req_builder.header(header, value);
         }
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("simulateTransaction").await;
         let response = req_builder.send().await?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("simulateTransaction", response.headers())
+            .await;
         let response: SimulateTransactionResponse = response
             .json()
             .await
@@ -2423,7 +2429,7 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("simulateTransaction").await;
         let response = tokio::time::timeout(self.request_timeout, req_builder.send())
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
@@ -2436,7 +2442,9 @@ impl SimulationEngine {
                     SimulationError::RpcRequestFailed(format!("Network error: {}", e))
                 }
             })?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("simulateTransaction", response.headers())
+            .await;
 
         if !response.status().is_success() {
             return Err(SimulationError::RpcRequestFailed(format!(
@@ -2684,12 +2692,14 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response = tokio::time::timeout(self.request_timeout, req_builder.send())
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
             .map_err(|e| SimulationError::RpcRequestFailed(format!("Network error: {}", e)))?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response.headers())
+            .await;
 
         if !response.status().is_success() {
             return Err(SimulationError::RpcRequestFailed(format!(

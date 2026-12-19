@@ -10,6 +10,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
+async-graphql = "7"
 soroban-sdk = { version = "22.0.0" }
 soroban-env-host = { version = "22" }
 tokio = { version = "1", features = ["full"] }
