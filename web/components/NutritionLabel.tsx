@@ -102,6 +102,7 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
   );
 
   const peak = overallPercent(metrics);
+  const noResourcesConsumed = metrics.every((metric) => metric.value === 0);
   const peakSeverity = metrics.reduce<NutritionSeverity>(
     (worst, m) => (m.percent >= peak ? m.severity : worst),
     'low',
@@ -179,6 +180,15 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
         <div className="border-b border-[var(--text-primary)] pb-1 mt-1 text-xs text-[var(--text-secondary)]">
           1 transaction{functionName ? ` (${functionName})` : ''}
         </div>
+
+        {noResourcesConsumed && (
+          <p
+            role="status"
+            className="mt-2 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-1.5 text-xs text-cyan-700"
+          >
+            No resources consumed — this may indicate an empty or no-op contract.
+          </p>
+        )}
 
         {/* Headline figure */}
         <div className="border-b-8 border-[var(--text-primary)] py-1 flex items-end justify-between">
