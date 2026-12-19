@@ -1,6 +1,7 @@
 use crate::simulation::{SimulationEngine, SimulationError, SorobanResources};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::path::PathBuf;
+use thiserror::Error;
 use utoipa::ToSchema;
 
 // ── Regression threshold ─────────────────────────────────────────────────────
@@ -27,22 +28,95 @@ pub enum CompareMode {
     },
 }
 
+/// Errors produced while running a comparison.
+///
+/// A comparison is a diff between a *current* snapshot and a *baseline*
+/// snapshot. When the baseline is missing (for example because only a single
+/// snapshot exists for a contract) the operation must fail with
+/// [`ComparisonError::BaselineNotFound`] instead of panicking, so the HTTP
+/// layer can translate it into a structured `404 Not Found` response.
+#[derive(Error, Debug)]
+pub enum ComparisonError {
+    /// No baseline snapshot is available to diff the current snapshot against.
+    ///
+    /// The payload is the identifier of the snapshot that was requested (or the
+    /// current snapshot when no baseline id exists yet).
+    #[error("Baseline snapshot not found: {0}")]
+    BaselineNotFound(String),
+
+    /// A snapshot could not be captured because the underlying simulation
+    /// failed.
+    #[error(transparent)]
+    Simulation(#[from] SimulationError),
+}
+
+/// A point-in-time capture of a contract's measured resource usage.
+///
+/// Snapshots are the inputs to a comparison: the most recent snapshot is the
+/// *current* side of the diff and the preceding one is the *baseline*.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Identifier for the snapshot (a contract id, version label or WASM path).
+    pub id: String,
+    /// Resource metrics captured for this snapshot.
+    pub resources: SorobanResources,
+}
+
+impl Snapshot {
+    /// Build a snapshot from an identifier and measured resource usage.
+    pub fn new(id: impl Into<String>, resources: SorobanResources) -> Self {
+        Self {
+            id: id.into(),
+            resources,
+        }
+    }
+}
+
+/// Round a percentage change value to two decimal places.
+pub fn round_two_decimals(val: f64) -> f64 {
+    if !val.is_finite() {
+        return val;
+    }
+    let rounded = (val * 100.0).round() / 100.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+fn serialize_rounded_f64<S>(val: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_f64(round_two_decimals(*val))
+}
+
 /// Percentage change for each tracked resource metric.
+///
+/// All percent-change values are rounded to two decimal places before
+/// serialisation (e.g. `15.42` means a 15.42% increase) to prevent floating-point
+/// drift across successive comparisons.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ResourceDelta {
-    /// CPU instruction change (e.g. +15.4 means 15.4% increase)
+    /// CPU instruction change percentage, rounded to two decimal places (e.g. +15.40 means 15.4% increase)
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(15.4))]
     pub cpu_instructions: f64,
-    /// RAM byte change
+    /// RAM byte change percentage, rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(-2.1))]
     pub ram_bytes: f64,
-    /// Ledger read bytes change
+    /// Ledger read bytes change percentage, rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(0.0))]
     pub ledger_read_bytes: f64,
-    /// Ledger write bytes change
+    /// Ledger write bytes change percentage, rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(5.3))]
     pub ledger_write_bytes: f64,
-    /// Transaction size bytes change
+    /// Transaction size bytes change percentage, rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(1.0))]
     pub transaction_size_bytes: f64,
 }
@@ -50,9 +124,12 @@ pub struct ResourceDelta {
 /// A single regression alert for a resource that exceeds the threshold.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RegressionFlag {
+    // Keep this object-shaped payload forward-compatible: older clients must
+    // continue to deserialize flags when the server adds new fields.
     /// The resource that regressed (e.g. "cpu_instructions")
     pub resource: String,
-    /// Percentage change
+    /// Percentage change rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     pub change_percent: f64,
     /// "high" if >10%, "critical" if >25%
     pub severity: String,
@@ -83,7 +160,7 @@ pub struct RegressionReport {
 pub async fn run_comparison(
     engine: &SimulationEngine,
     mode: CompareMode,
-) -> Result<RegressionReport, SimulationError> {
+) -> Result<RegressionReport, ComparisonError> {
     let (current_resources, base_resources) = match mode {
         CompareMode::LocalVsLocal {
             current_wasm,
@@ -135,6 +212,33 @@ pub async fn run_comparison(
     };
 
     Ok(build_report(current_resources, base_resources))
+}
+
+/// Compare the most recent snapshot in `snapshots` against its baseline.
+///
+/// The last element is treated as the *current* snapshot and the element before
+/// it as the *baseline*. A comparison requires at least two snapshots: with
+/// only one snapshot there is nothing to diff against, and with none there is
+/// no snapshot at all. Both cases return
+/// [`ComparisonError::BaselineNotFound`] rather than panicking on an
+/// out-of-bounds index or unwrapping a `None`.
+///
+/// This is the snapshot-based counterpart to [`run_comparison`], which captures
+/// its snapshots live through a [`SimulationEngine`].
+pub fn compare_snapshots(snapshots: &[Snapshot]) -> Result<RegressionReport, ComparisonError> {
+    match snapshots.split_last() {
+        Some((current, baseline_candidates)) => match baseline_candidates.last() {
+            Some(baseline) => Ok(build_report(
+                current.resources.clone(),
+                baseline.resources.clone(),
+            )),
+            // Only the current snapshot exists — there is no baseline to diff
+            // against. Surface this as a typed error instead of panicking.
+            None => Err(ComparisonError::BaselineNotFound(current.id.clone())),
+        },
+        // No snapshots were provided at all.
+        None => Err(ComparisonError::BaselineNotFound("<none>".to_string())),
+    }
 }
 
 /// Build a `RegressionReport` from two sets of resource metrics.
@@ -221,7 +325,8 @@ fn pct_change(current: u64, base: u64) -> f64 {
     if base == 0 {
         return 0.0;
     }
-    ((current as f64 - base as f64) / base as f64) * 100.0
+    let val = ((current as f64 - base as f64) / base as f64) * 100.0;
+    round_two_decimals(val)
 }
 
 /// Pretty-print a `RegressionReport` to stdout (used by the CLI).
@@ -309,6 +414,7 @@ fn print_metric_row(label: &str, current: u64, base: u64, delta: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::AppError;
 
     fn make_resources(cpu: u64, ram: u64, lr: u64, lw: u64, tx: u64) -> SorobanResources {
         SorobanResources {
@@ -332,6 +438,25 @@ mod tests {
         assert!((deltas.ledger_read_bytes - 25.0).abs() < 0.001);
         assert!((deltas.ledger_write_bytes - 0.0).abs() < 0.001);
         assert!((deltas.transaction_size_bytes - 0.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_calculate_deltas_precision_rounding() {
+        let current = make_resources(1, 10003, 1001, 100, 200);
+        let base = make_resources(3, 10000, 1000, 100, 200);
+
+        let deltas = calculate_deltas(&current, &base);
+
+        // (1 - 3) / 3 * 100 = -66.666666... rounded to 2 decimal places = -66.67
+        assert_eq!(deltas.cpu_instructions, -66.67);
+        // (10003 - 10000) / 10000 * 100 = 0.03%
+        assert_eq!(deltas.ram_bytes, 0.03);
+        // (1001 - 1000) / 1000 * 100 = 0.1%
+        assert_eq!(deltas.ledger_read_bytes, 0.1);
+
+        let json = serde_json::to_string(&deltas).expect("should serialize");
+        assert!(json.contains("\"cpu_instructions\":-66.67"));
+        assert!(json.contains("\"ram_bytes\":0.03"));
     }
 
     #[test]
@@ -439,6 +564,24 @@ mod tests {
     }
 
     #[test]
+    fn test_regression_report_ignores_future_flag_fields() {
+        let json = r#"
+        {
+            "current": {"cpu_instructions": 1150, "ram_bytes": 2000, "ledger_read_bytes": 500, "ledger_write_bytes": 300, "transaction_size_bytes": 100},
+            "base": {"cpu_instructions": 1000, "ram_bytes": 2000, "ledger_read_bytes": 400, "ledger_write_bytes": 300, "transaction_size_bytes": 100},
+            "deltas": {"cpu_instructions": 15.0, "ram_bytes": 0.0, "ledger_read_bytes": 25.0, "ledger_write_bytes": 0.0, "transaction_size_bytes": 0.0},
+            "regression_flags": [{"resource": "cpu_instructions", "change_percent": 15.0, "severity": "high", "flag_code": "future_server_flag"}],
+            "summary": "2 regression(s) detected"
+        }
+        "#;
+
+        let report: RegressionReport = serde_json::from_str(json)
+            .expect("new server flag fields must not break older clients");
+        assert_eq!(report.regression_flags.len(), 1);
+        assert_eq!(report.regression_flags[0].resource, "cpu_instructions");
+    }
+
+    #[test]
     fn test_regression_severity_levels() {
         let deltas = ResourceDelta {
             cpu_instructions: 12.0, // high
@@ -498,5 +641,77 @@ mod tests {
         assert_eq!(report.regression_flags.len(), 1);
         assert_eq!(report.regression_flags[0].resource, "cpu_instructions");
         assert!(report.summary.contains("regression(s) detected"));
+    }
+
+    // ── Snapshot / baseline resolution ───────────────────────────────────
+
+    fn make_snapshot(id: &str, cpu: u64, ram: u64, lr: u64, lw: u64, tx: u64) -> Snapshot {
+        Snapshot::new(id, make_resources(cpu, ram, lr, lw, tx))
+    }
+
+    #[test]
+    fn test_compare_snapshots_two_snapshots_compare_fine() {
+        let baseline = make_snapshot("v1", 1000, 2000, 400, 300, 100);
+        let current = make_snapshot("v2", 1150, 2000, 500, 300, 100);
+
+        let report =
+            compare_snapshots(&[baseline, current]).expect("two snapshots should compare fine");
+
+        assert_eq!(report.current.cpu_instructions, 1150);
+        assert_eq!(report.base.cpu_instructions, 1000);
+        assert!((report.deltas.cpu_instructions - 15.0).abs() < 0.001);
+        assert!(report
+            .regression_flags
+            .iter()
+            .any(|f| f.resource == "cpu_instructions"));
+    }
+
+    #[test]
+    fn test_compare_snapshots_single_snapshot_returns_baseline_not_found() {
+        let only = make_snapshot("v1", 1000, 2000, 400, 300, 100);
+
+        // Must not panic: a lone snapshot has no baseline, so it returns the
+        // typed `BaselineNotFound` error instead of indexing out of bounds.
+        let err = compare_snapshots(&[only]).expect_err("a single snapshot has no baseline");
+
+        match err {
+            ComparisonError::BaselineNotFound(id) => assert_eq!(id, "v1"),
+            other => panic!("expected ComparisonError::BaselineNotFound, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_compare_snapshots_empty_returns_baseline_not_found() {
+        let err = compare_snapshots(&[]).expect_err("no snapshots to compare");
+
+        assert!(matches!(err, ComparisonError::BaselineNotFound(_)));
+    }
+
+    #[test]
+    fn test_baseline_not_found_maps_to_http_404() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let app_error: AppError = ComparisonError::BaselineNotFound("v1".to_string()).into();
+
+        assert_eq!(
+            app_error.into_response().status(),
+            StatusCode::NOT_FOUND,
+            "BaselineNotFound must surface as HTTP 404"
+        );
+    }
+
+    #[test]
+    fn test_simulation_failure_maps_to_http_500() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let app_error: AppError =
+            ComparisonError::Simulation(SimulationError::NodeTimeout).into();
+
+        assert_eq!(
+            app_error.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

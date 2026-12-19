@@ -498,12 +498,27 @@ export const analyzeService = {
   analyze(req: AnalyzeRequest, token?: string): Promise<AnalyzeResponse> {
     return simulationQueueManager.enqueue(() =>
       apiClient.post<AnalyzeResponse>('/analyze', req, { token }),
+    token === undefined ? { type: 'analyze', payload: req } : undefined,
     );
   },
 
   analyzeWasm(req: AnalyzeWasmRequest, token?: string): Promise<AnalyzeResponse> {
-      apiClient.post<AnalyzeResponse>('/analyze/wasm', req, { token }),
+    return apiClient.post<AnalyzeResponse>('/analyze/wasm', req, { token });
+  },
 };
+
+simulationQueueManager.registerRestoreHandler('analyze', (payload) => {
+  if (
+    typeof payload !== 'object' ||
+    payload === null ||
+    Array.isArray(payload) ||
+    !('contract_id' in payload) ||
+    !('function_name' in payload)
+  ) {
+    throw new Error('Stored analysis request is invalid');
+  }
+  return apiClient.post<AnalyzeResponse>('/analyze', payload);
+});
 
         {/* SUCCESS STATE */}
         {uploadState === 'success' && droppedFile && (

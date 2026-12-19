@@ -157,8 +157,27 @@ fn default_event_bus_capacity() -> usize {
     256
 }
 
+/// Default alert deduplication window, in seconds (issue #24).
+///
+/// One minute is long enough to absorb a resource flapping around the alarm
+/// threshold at the default 10 s sampling cadence, and short enough that a
+/// genuinely new breach is still reported promptly.
+fn default_alarm_dedup_window_secs() -> u64 {
+    60
+}
+
 fn default_log_format_json() -> bool {
     false
+}
+
+/// Consecutive provider failures before the circuit breaker opens (issue #507).
+fn default_circuit_breaker_threshold() -> u64 {
+    3
+}
+
+/// How long (seconds) an open circuit breaker stays open before probing again.
+fn default_circuit_breaker_cooldown_secs() -> u64 {
+    300
 }
 
 // ---------------------------------------------------------------------------
@@ -251,6 +270,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub inbound_webhook_secret: String,
 
+    /// Allowed inbound webhook clock skew in seconds; zero requires the current second.
+    /// Env: `WEBHOOK_TIMESTAMP_TOLERANCE_SECS`; default: 300.
+    #[serde(default = "crate::webhook_validation::default_timestamp_tolerance_secs")]
+    pub webhook_timestamp_tolerance_secs: u64,
+
     // --- Provider registry ---
 
     /// Stable identifier for this node in the gossip registry.
@@ -267,6 +291,16 @@ pub struct AppConfig {
     /// Env: `REGISTRY_SEED_PEERS` · Default: `""`
     #[serde(default)]
     pub registry_seed_peers: String,
+
+    /// Number of consecutive failures before a provider's circuit breaker opens.
+    /// Env: `CIRCUIT_BREAKER_THRESHOLD` · Default: `3`
+    #[serde(default = "default_circuit_breaker_threshold")]
+    pub circuit_breaker_threshold: u64,
+
+    /// Cooldown (seconds) an open circuit breaker waits before probing again.
+    /// Env: `CIRCUIT_BREAKER_COOLDOWN_SECS` · Default: `300`
+    #[serde(default = "default_circuit_breaker_cooldown_secs")]
+    pub circuit_breaker_cooldown_secs: u64,
 
     // --- Health & gossip ---
 
@@ -310,6 +344,14 @@ pub struct AppConfig {
     /// Env: `MAX_CONCURRENT_JOBS` · Default: `10`
     #[serde(default = "default_max_concurrent_jobs")]
     pub max_concurrent_jobs: usize,
+
+    // --- Simulation service (per-API-key limits) ---
+
+    /// Maximum number of simulations a single API key may run concurrently
+    /// before the service rejects further requests with `429 Too Many Requests`.
+    /// Env: `MAX_CONCURRENT_SIMULATIONS_PER_KEY` · Default: `8`
+    #[serde(default = "default_max_concurrent_simulations_per_key")]
+    pub max_concurrent_simulations_per_key: usize,
 
     // --- Event worker pool ---
 
@@ -355,12 +397,36 @@ pub struct AppConfig {
     #[serde(default = "default_max_ledger_age")]
     pub max_ledger_age: u32,
 
+    /// TTL in seconds for the in-memory contract ledger cache.
+    /// Env: `LEDGER_CACHE_TTL_SECS` · Default: `300`
+    #[serde(default = "default_ledger_cache_ttl_secs")]
+    pub ledger_cache_ttl_secs: u64,
+
     // --- WebSocket event bus ---
 
-    /// Per-subscriber in-flight event buffer capacity. Clamped to [16, 65536].
+    /// Per-subscriber in-flight event buffer capacity. Clamped to [16, 65536];
+    /// a value outside that range is adjusted and logged as a warning.
+    ///
+    /// Tradeoff: memory per subscriber grows linearly with this value, so a
+    /// larger capacity keeps more buffered events (fewer dropped/Lagged events
+    /// under bursty load) at the cost of more RAM per connected subscriber.
+    /// Raise it for high-throughput deployments; the 65536 ceiling keeps an
+    /// untrusted config from exhausting memory.
     /// Env: `EVENT_BUS_CAPACITY` · Default: `256`
     #[serde(default = "default_event_bus_capacity")]
     pub event_bus_capacity: usize,
+
+    // --- System resource alarms ---
+
+    /// Minimum number of seconds between two alerts for the same resource.
+    ///
+    /// The host CPU/RAM alarm monitor is edge-triggered, so without a window a
+    /// resource oscillating around the alarm threshold emits an alert on every
+    /// sampling interval. Set to `0` to disable rate limiting and report every
+    /// edge transition.
+    /// Env: `ALARM_DEDUP_WINDOW_SECS` · Default: `60`
+    #[serde(default = "default_alarm_dedup_window_secs")]
+    pub alarm_dedup_window_secs: u64,
 
     // --- Deployment environment ---
 
@@ -373,6 +439,14 @@ pub struct AppConfig {
 
 fn default_app_env() -> String {
     "development".to_string()
+}
+
+fn default_ledger_cache_ttl_secs() -> u64 {
+    300
+}
+
+fn default_max_concurrent_simulations_per_key() -> usize {
+    8
 }
 
 impl AppConfig {
@@ -401,6 +475,7 @@ impl AppConfig {
     /// | `soroban_rpc_url` | Must not point to Stellar testnet |
     /// | `cors_allowed_origins` | Must not be empty (allow-all) |
     /// | `jwt_private_key` | Must be explicitly provided |
+    /// | `server_port` | Must be in the range `1..=65535` |
     /// | `inbound_webhook_secret` | Must be non-empty when webhooks are used |
     pub fn validate_production(&self) -> Result<(), ConfigLoadError> {
         if !self.is_production() {
@@ -408,6 +483,14 @@ impl AppConfig {
         }
 
         let mut errors: Vec<String> = Vec::new();
+
+        if self.server_port == 0 {
+            errors.push(
+                "SERVER_PORT: must be between 1 and 65535 in production; port 0 requests an \
+                 OS-assigned port."
+                    .to_string(),
+            );
+        }
 
         // Database must be a real PostgreSQL connection in production.
         if self.database_url.starts_with("sqlite://") {
@@ -522,12 +605,24 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
         .set_default("registry_instance_id", "")?
         .set_default("registry_public_url", "")?
         .set_default("registry_seed_peers", "")?
+        .set_default(
+            "circuit_breaker_threshold",
+            default_circuit_breaker_threshold(),
+        )?
+        .set_default(
+            "circuit_breaker_cooldown_secs",
+            default_circuit_breaker_cooldown_secs(),
+        )?
         .set_default("health_check_interval_secs", default_health_check_interval_secs())?
         .set_default("gossip_interval_secs", default_gossip_interval_secs())?
         .set_default("simulation_timeout_secs", default_simulation_timeout_secs())?
         .set_default("max_total_retry_duration_secs", default_max_total_retry_duration_secs())?
         .set_default("job_timeout_secs", default_job_timeout_secs())?
         .set_default("max_concurrent_jobs", default_max_concurrent_jobs())?
+        .set_default(
+            "max_concurrent_simulations_per_key",
+            default_max_concurrent_simulations_per_key(),
+        )?
         .set_default("event_worker_threads", default_event_worker_threads())?
         .set_default(
             "fee_collection_interval_secs",
@@ -541,10 +636,21 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
         )?
         .set_default("disk_cache_path", default_disk_cache_path())?
         .set_default("max_ledger_age", default_max_ledger_age())?
+        .set_default("ledger_cache_ttl_secs", default_ledger_cache_ttl_secs())?
         .set_default("event_bus_capacity", default_event_bus_capacity())?
         .set_default("cors_allowed_origins", "")?
         .set_default("allowed_origins", "")?
         .set_default("inbound_webhook_secret", "")?
+        .set_default(
+            "webhook_timestamp_tolerance_secs",
+            crate::webhook_validation::default_timestamp_tolerance_secs(),
+        )?
+        // Alert deduplication window (issue #24); resolved at alarm-manager
+        // initialisation in `main.rs`.
+        .set_default(
+            "alarm_dedup_window_secs",
+            default_alarm_dedup_window_secs(),
+        )?
         .set_default("app_env", default_app_env())?
         .build()?
         .try_deserialize()?;
@@ -564,6 +670,47 @@ mod tests {
     use super::*;
     use std::env;
 
+    #[test]
+    fn webhook_timestamp_tolerance_defaults_to_five_minutes() {
+        let cfg: AppConfig = Config::builder()
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(cfg.webhook_timestamp_tolerance_secs, 300);
+    }
+
+    #[test]
+    fn webhook_timestamp_tolerance_loads_environment_values() {
+        // An explicit source avoids changing the process environment in parallel tests.
+        for value in ["0", "30", "900"] {
+            let source = [("WEBHOOK_TIMESTAMP_TOLERANCE_SECS".into(), value.into())]
+                .into_iter()
+                .collect();
+            let cfg: AppConfig = Config::builder()
+                .add_source(config::Environment::default().source(Some(source)))
+                .build()
+                .unwrap()
+                .try_deserialize()
+                .unwrap();
+            assert_eq!(
+                cfg.webhook_timestamp_tolerance_secs,
+                value.parse::<u64>().unwrap()
+            );
+        }
+        for value in ["-1", "invalid", "1.5", "18446744073709551616"] {
+            let source = [("WEBHOOK_TIMESTAMP_TOLERANCE_SECS".into(), value.into())]
+                .into_iter()
+                .collect();
+            let result = Config::builder()
+                .add_source(config::Environment::default().source(Some(source)))
+                .build()
+                .unwrap()
+                .try_deserialize::<AppConfig>();
+            assert!(result.is_err(), "invalid tolerance {value} should be rejected");
+        }
+    }
+
     /// Helper: remove a set of env vars after the test, regardless of outcome.
     struct EnvGuard(Vec<String>);
     impl Drop for EnvGuard {
@@ -579,6 +726,29 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    fn webhook_timestamp_tolerance_defaults_and_overrides() {
+        let defaults: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.webhook_timestamp_tolerance_secs, 300);
+        for seconds in [0, 30, 900] {
+            let config: AppConfig = serde_json::from_value(serde_json::json!({
+                "webhook_timestamp_tolerance_secs": seconds
+            }))
+            .unwrap();
+            assert_eq!(config.webhook_timestamp_tolerance_secs, seconds);
+        }
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!("invalid"),
+            serde_json::json!(1.5),
+        ] {
+            assert!(serde_json::from_value::<AppConfig>(serde_json::json!({
+                "webhook_timestamp_tolerance_secs": invalid
+            }))
+            .is_err());
+        }
+    }
+
+    #[test]
     fn defaults_are_applied_when_no_env_is_set() {
         // These keys must not be set by the outer test environment.
         let keys = vec![
@@ -587,6 +757,7 @@ mod tests {
             "SOROBAN_RPC_URL",
             "NETWORK_PASSPHRASE",
             "DATABASE_URL",
+            "LEDGER_CACHE_TTL_SECS",
             "APP_ENV",
         ];
         for k in &keys {
@@ -604,7 +775,69 @@ mod tests {
             "Test SDF Network ; September 2015"
         );
         assert_eq!(cfg.database_url, "sqlite://Sky Moon Scope.db");
+        assert_eq!(cfg.ledger_cache_ttl_secs, 300);
         assert!(!cfg.is_production());
+    }
+
+    #[test]
+    fn ledger_cache_ttl_can_be_overridden_from_env() {
+        let _guard = EnvGuard(vec!["LEDGER_CACHE_TTL_SECS".into()]);
+
+        env::set_var("LEDGER_CACHE_TTL_SECS", "45");
+        let cfg = load_config().expect("load_config should succeed");
+
+        assert_eq!(cfg.ledger_cache_ttl_secs, 45);
+    }
+
+    #[test]
+    fn circuit_breaker_defaults_are_applied() {
+        let _guard = EnvGuard(vec![
+            "CIRCUIT_BREAKER_THRESHOLD".into(),
+            "CIRCUIT_BREAKER_COOLDOWN_SECS".into(),
+        ]);
+        env::remove_var("CIRCUIT_BREAKER_THRESHOLD");
+        env::remove_var("CIRCUIT_BREAKER_COOLDOWN_SECS");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert_eq!(cfg.circuit_breaker_threshold, 3);
+        assert_eq!(cfg.circuit_breaker_cooldown_secs, 300);
+    }
+
+    #[test]
+    fn circuit_breaker_can_be_overridden_from_env() {
+        let _guard = EnvGuard(vec![
+            "CIRCUIT_BREAKER_THRESHOLD".into(),
+            "CIRCUIT_BREAKER_COOLDOWN_SECS".into(),
+        ]);
+
+        env::set_var("CIRCUIT_BREAKER_THRESHOLD", "5");
+        env::set_var("CIRCUIT_BREAKER_COOLDOWN_SECS", "30");
+        let cfg = load_config().expect("load_config should succeed");
+        assert_eq!(cfg.circuit_breaker_threshold, 5);
+        assert_eq!(cfg.circuit_breaker_cooldown_secs, 30);
+    }
+
+    #[test]
+    fn alarm_dedup_window_defaults_to_sixty_seconds() {
+        let _guard = EnvGuard(vec!["ALARM_DEDUP_WINDOW_SECS".into()]);
+        env::remove_var("ALARM_DEDUP_WINDOW_SECS");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert_eq!(cfg.alarm_dedup_window_secs, 60);
+    }
+
+    #[test]
+    fn alarm_dedup_window_can_be_overridden_from_env() {
+        let _guard = EnvGuard(vec!["ALARM_DEDUP_WINDOW_SECS".into()]);
+
+        env::set_var("ALARM_DEDUP_WINDOW_SECS", "15");
+        let cfg = load_config().expect("load_config should succeed");
+        assert_eq!(cfg.alarm_dedup_window_secs, 15);
+
+        // Zero is valid: it switches rate limiting off.
+        env::set_var("ALARM_DEDUP_WINDOW_SECS", "0");
+        let cfg = load_config().expect("load_config should succeed");
+        assert_eq!(cfg.alarm_dedup_window_secs, 0);
     }
 
     // ------------------------------------------------------------------
@@ -680,16 +913,19 @@ mod tests {
             cors_allowed_origins: "https://app.example.com".to_string(),
             jwt_private_key: Some("-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----".to_string()),
             // Remaining fields use defaults
-            server_port: 8080,
+            server_port: 65535,
             rust_log: "info".to_string(),
             log_format_json: false,
             redis_url: "redis://127.0.0.1:6379".to_string(),
             rpc_providers: String::new(),
             allowed_origins: String::new(),
             inbound_webhook_secret: String::new(),
+            webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
             registry_seed_peers: String::new(),
+            circuit_breaker_threshold: 3,
+            circuit_breaker_cooldown_secs: 300,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
@@ -704,6 +940,8 @@ mod tests {
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
             max_ledger_age: 100,
+            ledger_cache_ttl_secs: 300,
+            max_concurrent_simulations_per_key: 8,
             event_bus_capacity: 256,
         };
 
@@ -721,15 +959,18 @@ mod tests {
             cors_allowed_origins: String::new(), // ← bad: allow-all
             allowed_origins: String::new(),
             jwt_private_key: None,               // ← bad: no key
-            server_port: 8080,
+            server_port: 0,
             rust_log: "info".to_string(),
             log_format_json: false,
             redis_url: "redis://127.0.0.1:6379".to_string(),
             rpc_providers: String::new(),
             inbound_webhook_secret: String::new(),
+            webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
             registry_seed_peers: String::new(),
+            circuit_breaker_threshold: 3,
+            circuit_breaker_cooldown_secs: 300,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
@@ -744,6 +985,8 @@ mod tests {
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
             max_ledger_age: 100,
+            ledger_cache_ttl_secs: 300,
+            max_concurrent_simulations_per_key: 8,
             event_bus_capacity: 256,
         };
 
@@ -751,13 +994,14 @@ mod tests {
         assert!(result.is_err(), "expected validation to fail");
 
         if let Err(ConfigLoadError::Validation(errors)) = result {
-            // All five misconfigured fields must be reported in one shot.
+            // All misconfigured fields must be reported in one shot.
             assert_eq!(
                 errors.len(),
-                5,
-                "expected 5 validation errors, got {}: {errors:#?}",
+                6,
+                "expected 6 validation errors, got {}: {errors:#?}",
                 errors.len()
             );
+            assert!(errors.iter().any(|error| error.contains("SERVER_PORT")));
         } else {
             panic!("expected ConfigLoadError::Validation variant");
         }
@@ -774,15 +1018,18 @@ mod tests {
             cors_allowed_origins: String::new(),
             allowed_origins: String::new(),
             jwt_private_key: None,
-            server_port: 8080,
+            server_port: 0,
             rust_log: "info".to_string(),
             log_format_json: false,
             redis_url: "redis://127.0.0.1:6379".to_string(),
             rpc_providers: String::new(),
             inbound_webhook_secret: String::new(),
+            webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
             registry_seed_peers: String::new(),
+            circuit_breaker_threshold: 3,
+            circuit_breaker_cooldown_secs: 300,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
@@ -797,6 +1044,8 @@ mod tests {
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
             max_ledger_age: 100,
+            ledger_cache_ttl_secs: 300,
+            max_concurrent_simulations_per_key: 8,
             event_bus_capacity: 256,
         };
 

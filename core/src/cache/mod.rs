@@ -30,19 +30,7 @@ const CACHE_TTL_SECS: u64 = 3_600;
 const CACHE_MAX_CAPACITY: u64 = 1_000;
 const DEFAULT_MAX_CACHE_SIZE_MB: u64 = 100;
 
-/// Default TTL for the in-memory ledger entry cache. Overridable via the
-/// `LEDGER_CACHE_TTL_SECS` env var so deployments can tune freshness vs.
-/// hit rate without a rebuild.
-const LEDGER_CACHE_TTL_SECS_DEFAULT: u64 = 300;
 const LEDGER_CACHE_MAX_CAPACITY: u64 = 5_000;
-
-fn ledger_cache_ttl() -> Duration {
-    std::env::var("LEDGER_CACHE_TTL_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(LEDGER_CACHE_TTL_SECS_DEFAULT))
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheEntry<T> {
@@ -51,11 +39,28 @@ struct CacheEntry<T> {
     timestamp: u64,
 }
 
-fn current_timestamp_millis() -> u64 {
+fn current_timestamp_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_secs()
+}
+
+fn normalized_timestamp_secs(timestamp: u64) -> u64 {
+    // Accept entries written by older builds that used milliseconds.
+    if timestamp >= 1_000_000_000_000 {
+        timestamp / 1_000
+    } else {
+        timestamp
+    }
+}
+
+fn timestamp_is_expired(timestamp: u64, now_secs: u64, ttl_secs: u64) -> bool {
+    let timestamp_secs = normalized_timestamp_secs(timestamp);
+    match timestamp_secs.checked_add(ttl_secs) {
+        Some(expires_at) => expires_at <= now_secs,
+        None => true,
+    }
 }
 
 pub struct SimulationCache {
@@ -97,9 +102,31 @@ impl SimulationCache {
         })
     }
 
-    pub fn generate_key(contract_id: &str, function_name: &str, args: &[String]) -> String {
+    pub fn generate_key(
+        contract_id: &str,
+        function_name: &str,
+        args: &[String],
+        wasm_hash: Option<&[u8]>,
+    ) -> String {
+        let input = serde_json::to_vec(&(
+            contract_id,
+            function_name,
+            args,
+            wasm_hash.map(hex::encode),
+        ))
+        .expect("simulation cache key inputs are serializable");
+        let digest = Sha256::digest(input);
+        hex::encode(digest)
+    }
+
+    pub fn generate_key_with_network(
+        contract_id: &str,
+        function_name: &str,
+        args: &[String],
+        network: &str,
+    ) -> String {
         let args_json = serde_json::to_string(args).unwrap_or_else(|_| "[]".to_string());
-        let input = format!("{}{}{}", contract_id, function_name, args_json);
+        let input = format!("{}{}{}{}", contract_id, function_name, args_json, network);
         let digest = Sha256::digest(input.as_bytes());
         hex::encode(digest)
     }
@@ -114,6 +141,11 @@ impl SimulationCache {
 
         if let Ok(Some(bytes)) = self.l2.get(key) {
             if let Ok(entry) = serde_json::from_slice::<CacheEntry<SimulationResult>>(&bytes) {
+                if timestamp_is_expired(entry.timestamp, current_timestamp_secs(), CACHE_TTL_SECS) {
+                    let _ = self.l2.remove(key);
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 self.touch(key);
                 self.l1.insert(key.to_string(), entry.data.clone()).await;
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -127,15 +159,23 @@ impl SimulationCache {
         None
     }
 
+    /// Persist `result` into L1 and the on-disk `simulation_results` tree.
+    ///
+    /// The disk write is best-effort and is intentionally *not* fsynced: Sled
+    /// flushes asynchronously, so a crash shortly after this call may lose the
+    /// entry. That is tolerated here because a missing simulation result is
+    /// simply recomputed on the next request — unlike ledger entries, it must
+    /// not pay an fsync on the hot path.
     pub async fn set(&self, key: String, result: SimulationResult) {
         let entry = CacheEntry {
             ledger_sequence: result.latest_ledger,
-            timestamp: current_timestamp_millis(),
+            timestamp: current_timestamp_secs(),
             data: result.clone(),
         };
 
         if let Ok(bytes) = serde_json::to_vec(&entry) {
             if self.l2.insert(&key, bytes).is_ok() {
+                self.evict_expired();
                 self.evict_to_size();
             }
         }
@@ -149,7 +189,7 @@ impl SimulationCache {
         let Ok(mut entry) = serde_json::from_slice::<CacheEntry<SimulationResult>>(&bytes) else {
             return;
         };
-        entry.timestamp = current_timestamp_millis();
+        entry.timestamp = current_timestamp_secs();
         if let Ok(updated) = serde_json::to_vec(&entry) {
             let _ = self.l2.insert(key, updated);
         }
@@ -193,6 +233,27 @@ impl SimulationCache {
         }
     }
 
+    fn evict_expired(&self) -> u64 {
+        let now_secs = current_timestamp_secs();
+        let mut removed = 0u64;
+        for item in self.l2.iter() {
+            let Ok((key, value)) = item else {
+                continue;
+            };
+            let should_evict = match serde_json::from_slice::<CacheEntry<SimulationResult>>(value.as_ref()) {
+                Ok(entry) => timestamp_is_expired(entry.timestamp, now_secs, CACHE_TTL_SECS),
+                Err(_) => true,
+            };
+            if should_evict && self.l2.remove(&key).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            tracing::debug!(removed, "evicted expired simulation cache entries");
+        }
+        removed
+    }
+
     pub fn log_stats(&self) {
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
@@ -228,7 +289,7 @@ pub struct ContractCache {
 }
 
 impl ContractCache {
-    pub fn new(db: &Db) -> Self {
+    pub fn new(db: &Db, ledger_cache_ttl: Duration) -> Self {
         let wasm_tree = db
             .open_tree("wasm_bytes")
             .expect("Failed to open wasm_bytes tree");
@@ -237,7 +298,7 @@ impl ContractCache {
             .expect("Failed to open ledger_entries tree");
         let ledger_memory = SyncCache::builder()
             .max_capacity(LEDGER_CACHE_MAX_CAPACITY)
-            .time_to_live(ledger_cache_ttl())
+            .time_to_live(ledger_cache_ttl)
             .build();
         Self {
             wasm_tree,
@@ -276,17 +337,31 @@ impl ContractCache {
         None
     }
 
-    pub fn set_ledger_entry(&self, key_64: String, entry_bytes: Vec<u8>, ledger_sequence: u64) {
+    /// Insert a ledger entry and force it to disk before returning.
+    ///
+    /// Sled acknowledges writes from an in-memory buffer and only flushes to
+    /// stable storage asynchronously, so a crash immediately after a write
+    /// could lose the entry and leave the ledger cache inconsistent with
+    /// entries callers have already observed. We therefore fsync the store
+    /// after every ledger-entry write. The [`SimulationCache`] result tree
+    /// deliberately does *not* do this (see [`SimulationCache::set`]) because a
+    /// lost simulation result is simply recomputed.
+    pub async fn set_ledger_entry(
+        &self,
+        key_64: String,
+        entry_bytes: Vec<u8>,
+        ledger_sequence: u64,
+    ) {
         let entry = CacheEntry {
             data: entry_bytes,
             ledger_sequence,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            timestamp: current_timestamp_secs(),
         };
         if let Ok(bytes) = serde_json::to_vec(&entry) {
             let _ = self.ledger_tree.insert(key_64.clone(), bytes);
+            if let Err(e) = self.ledger_tree.flush_async().await {
+                tracing::warn!(error = %e, "failed to flush ledger entry cache to disk");
+            }
         }
         self.ledger_memory.insert(key_64, entry);
     }
@@ -328,6 +403,92 @@ mod tests {
 
         assert!(bounded.get("old").await.is_none());
         assert!(bounded.get("new").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn evicts_simulation_entries_after_ttl() {
+        let dir = tempdir().unwrap();
+        let db = sled::open(dir.path()).unwrap();
+        let cache = SimulationCache::new_with_max_cache_size_bytes(&db, 0);
+        let tree = db.open_tree("simulation_results").unwrap();
+
+        let expired = CacheEntry {
+            data: result(),
+            ledger_sequence: 1,
+            timestamp: current_timestamp_secs().saturating_sub(CACHE_TTL_SECS + 1),
+        };
+        tree.insert(
+            "expired",
+            serde_json::to_vec(&expired).expect("serialize expired entry"),
+        )
+        .unwrap();
+
+        assert_eq!(cache.evict_expired(), 1);
+        assert!(cache.get("expired").await.is_none());
+        assert!(tree.get("expired").unwrap().is_none());
+    }
+
+    #[test]
+    fn cache_key_generation_is_deterministic() {
+        let contract_id = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+        let function_name = "transfer";
+        let args = vec!["arg1".to_string(), "arg2".to_string()];
+
+        let key1 = SimulationCache::generate_key(contract_id, function_name, &args);
+        let key2 = SimulationCache::generate_key(contract_id, function_name, &args);
+
+        assert_eq!(key1, key2, "Same inputs should produce same cache key");
+    }
+
+    #[test]
+    fn cache_key_includes_all_parameters() {
+        let contract_id = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+        let function_name = "transfer";
+        let args = vec!["arg1".to_string()];
+
+        let key1 = SimulationCache::generate_key(contract_id, function_name, &args);
+        let key2 = SimulationCache::generate_key("DIFFERENT_CONTRACT", function_name, &args);
+        let key3 = SimulationCache::generate_key(contract_id, "different_function", &args);
+        let key4 = SimulationCache::generate_key(contract_id, function_name, &[]);
+
+        assert_ne!(key1, key2, "Different contract IDs should produce different keys");
+        assert_ne!(key1, key3, "Different function names should produce different keys");
+        assert_ne!(key1, key4, "Different args should produce different keys");
+    }
+
+    #[test]
+    fn cache_key_with_network_differentiates_networks() {
+        let contract_id = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+        let function_name = "transfer";
+        let args = vec!["arg1".to_string()];
+        let testnet = "Test SDF Network ; September 2015";
+        let mainnet = "Public Global Stellar Network ; September 2015";
+
+        let key_testnet =
+            SimulationCache::generate_key_with_network(contract_id, function_name, &args, testnet);
+        let key_mainnet =
+            SimulationCache::generate_key_with_network(contract_id, function_name, &args, mainnet);
+
+        assert_ne!(
+            key_testnet, key_mainnet,
+            "Different networks should produce different cache keys"
+        );
+    }
+
+    #[test]
+    fn cache_key_with_network_is_deterministic() {
+        let contract_id = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+        let function_name = "transfer";
+        let args = vec!["arg1".to_string()];
+        let network = "Test SDF Network ; September 2015";
+
+        let key1 = SimulationCache::generate_key_with_network(contract_id, function_name, &args, network);
+        let key2 = SimulationCache::generate_key_with_network(contract_id, function_name, &args, network);
+
+        assert_eq!(
+            key1, key2,
+            "Same inputs with same network should produce same cache key"
+        );
     }
 }
 

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use utoipa::ToSchema;
+use wasmparser::{Parser, Payload};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct GasGolfingSuggestion {
@@ -11,6 +12,13 @@ pub struct GasGolfingSuggestion {
     pub gas_saved_estimate: Option<u64>,
     pub suggested_fix: String,
     pub code_example: Option<String>,
+    /// Best-guess source toolchain this suggestion's example applies to,
+    /// inferred from the WASM `contractmetav0` custom section (e.g. `"rust"`
+    /// or `"unknown"`).  Rust-only code examples are omitted when the contract
+    /// was not compiled from Rust, so the field stays accurate for contracts
+    /// written in AssemblyScript or other Soroban-compatible languages.
+    #[serde(default)]
+    pub language_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -22,6 +30,38 @@ pub struct GasGolfingReport {
     pub summary: HashMap<String, usize>, // pattern_type -> count
 }
 
+/// Maximum accepted WASM binary size for a single gas-golfing analysis request.
+///
+/// The analyzer scans the whole binary in memory, so an unbounded input would
+/// let a single authenticated user allocate arbitrarily large buffers per
+/// concurrent request.  Inputs above this cap are rejected before any parsing
+/// or allocation happens; the route layer maps the resulting error to
+/// HTTP 413 Payload Too Large.
+pub const MAX_WASM_BYTES: usize = 2 * 1024 * 1024;
+
+/// Error returned when a gas-golfing analysis request is rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GasGolfingError {
+    /// The submitted WASM binary exceeds [`MAX_WASM_BYTES`].
+    ///
+    /// The route layer must map this to HTTP 413 Payload Too Large.
+    PayloadTooLarge { size: usize, max: usize },
+}
+
+impl std::fmt::Display for GasGolfingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GasGolfingError::PayloadTooLarge { size, max } => write!(
+                f,
+                "WASM binary too large: {} bytes exceeds the {} byte limit",
+                size, max
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GasGolfingError {}
+
 pub struct GasGolfingAnalyzer;
 
 impl Default for GasGolfingAnalyzer {
@@ -30,14 +70,97 @@ impl Default for GasGolfingAnalyzer {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Toolchain detection
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Name of the Soroban custom section that carries build/toolchain metadata.
+const CONTRACT_META_SECTION: &str = "contractmetav0";
+
+/// Metadata keys the Rust Soroban SDK records in `contractmetav0`.  Their
+/// presence identifies the contract as Rust-compiled; the keys are stored as
+/// UTF-8 inside the section so a raw byte search is sufficient.
+const RUST_META_KEYS: [&[u8]; 2] = [b"rsver", b"rssdkver"];
+
+/// Source toolchain inferred from the contract's WASM metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Toolchain {
+    /// Contract compiled from Rust (embeds `rsver`/`rssdkver` metadata).
+    Rust,
+    /// Toolchain could not be determined; Rust-only examples must be withheld.
+    Unknown,
+}
+
+impl Toolchain {
+    /// Stable identifier exposed on each suggestion via `language_hint`.
+    fn hint(self) -> &'static str {
+        match self {
+            Toolchain::Rust => "rust",
+            Toolchain::Unknown => "unknown",
+        }
+    }
+
+    fn is_rust(self) -> bool {
+        matches!(self, Toolchain::Rust)
+    }
+}
+
+/// Detect the contract's source toolchain from the toolchain metadata the
+/// compiler embeds in the WASM `contractmetav0` custom section.  Contracts
+/// built with the Rust SDK record `rsver`/`rssdkver`; anything else is treated
+/// as an unknown (non-Rust) toolchain.  Never panics — malformed input simply
+/// yields [`Toolchain::Unknown`].
+fn detect_toolchain(wasm_bytes: &[u8]) -> Toolchain {
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        if let Ok(Payload::CustomSection(reader)) = payload {
+            if reader.name() == CONTRACT_META_SECTION
+                && RUST_META_KEYS
+                    .iter()
+                    .any(|key| contains_subslice(reader.data(), key))
+            {
+                return Toolchain::Rust;
+            }
+        }
+    }
+    Toolchain::Unknown
+}
+
+/// Returns `true` when `needle` occurs contiguously within `haystack`.
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 impl GasGolfingAnalyzer {
     pub fn new() -> Self {
         Self
     }
 
+    /// Analyze a WASM binary, rejecting inputs larger than [`MAX_WASM_BYTES`]
+    /// before any parsing or allocation takes place.
+    ///
+    /// The route layer should call this entry point and map
+    /// [`GasGolfingError::PayloadTooLarge`] to HTTP 413 Payload Too Large.
+    pub fn analyze_wasm_checked(
+        &self,
+        wasm_bytes: &[u8],
+        contract_name: &str,
+    ) -> Result<GasGolfingReport, GasGolfingError> {
+        if wasm_bytes.len() > MAX_WASM_BYTES {
+            return Err(GasGolfingError::PayloadTooLarge {
+                size: wasm_bytes.len(),
+                max: MAX_WASM_BYTES,
+            });
+        }
+        Ok(self.analyze_wasm(wasm_bytes, contract_name))
+    }
+
     pub fn analyze_wasm(&self, wasm_bytes: &[u8], contract_name: &str) -> GasGolfingReport {
         let mut suggestions = Vec::new();
         let mut summary = HashMap::new();
+
+        // Detect the source toolchain once so every suggestion can be tagged
+        // with a `language_hint` and its example filtered accordingly.
+        let toolchain = detect_toolchain(wasm_bytes);
 
         // Analyze WASM bytecode for common gas-heavy patterns
         suggestions.extend(self.analyze_loop_patterns(wasm_bytes));
@@ -45,6 +168,17 @@ impl GasGolfingAnalyzer {
         suggestions.extend(self.analyze_arithmetic_patterns(wasm_bytes));
         suggestions.extend(self.analyze_storage_patterns(wasm_bytes));
         suggestions.extend(self.analyze_branching_patterns(wasm_bytes));
+
+        // The embedded `code_example`s are Rust source snippets, so they are
+        // irrelevant and misleading for contracts built with another Soroban
+        // toolchain (e.g. AssemblyScript).  Tag each suggestion with the
+        // detected toolchain and drop the example unless it is Rust (ISSUE-060).
+        for suggestion in suggestions.iter_mut() {
+            suggestion.language_hint = Some(toolchain.hint().to_string());
+            if !toolchain.is_rust() {
+                suggestion.code_example = None;
+            }
+        }
 
         // Build summary
         for suggestion in &suggestions {
@@ -128,6 +262,7 @@ impl GasGolfingAnalyzer {
                      With:\n  count = mask.count_ones();"
                         .to_string(),
                 ),
+                language_hint: None,
             });
         }
 
@@ -185,6 +320,7 @@ impl GasGolfingAnalyzer {
                      into a default Vec inside a loop"
                         .to_string(),
                 ),
+                language_hint: None,
             });
         }
 
@@ -248,6 +384,7 @@ impl GasGolfingAnalyzer {
                      use reciprocal multiplication for known constant divisors"
                         .to_string(),
                 code_example: Some("Replace: x / 2\nWith: x >> 1\n\nReplace: x % 8\nWith: x & 7".to_string()),
+                language_hint: None,
             });
         }
 
@@ -263,6 +400,7 @@ impl GasGolfingAnalyzer {
                 suggested_fix:
                     "Use bitwise shifts for multiplication/division by powers of 2".to_string(),
                 code_example: Some("Replace: x * 8\nWith: x << 3".to_string()),
+                language_hint: None,
             });
         }
 
@@ -319,6 +457,7 @@ impl GasGolfingAnalyzer {
                 code_example: Some(
                     "Use a single storage update instead of multiple separate calls".to_string(),
                 ),
+                language_hint: None,
             });
         }
 
@@ -366,6 +505,7 @@ impl GasGolfingAnalyzer {
                 code_example: Some(
                     "Replace nested if-else with a lookup table or early returns".to_string(),
                 ),
+                language_hint: None,
             });
         }
 
@@ -380,6 +520,41 @@ mod tests {
     // -------------------------------------------------------------------------
     // Smoke test: basic end-to-end contract analysis
     // -------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------
+    // Payload size cap (ISSUE-031)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_oversized_wasm_is_rejected() {
+        let analyzer = GasGolfingAnalyzer::new();
+
+        // One byte over the cap must be rejected before analysis begins.
+        let oversized = vec![0u8; MAX_WASM_BYTES + 1];
+        let err = analyzer
+            .analyze_wasm_checked(&oversized, "too_big")
+            .expect_err("oversized WASM must be rejected");
+
+        assert_eq!(
+            err,
+            GasGolfingError::PayloadTooLarge {
+                size: MAX_WASM_BYTES + 1,
+                max: MAX_WASM_BYTES,
+            }
+        );
+    }
+
+    #[test]
+    fn test_wasm_at_size_cap_is_accepted() {
+        let analyzer = GasGolfingAnalyzer::new();
+
+        let at_cap = vec![0u8; MAX_WASM_BYTES];
+        let report = analyzer
+            .analyze_wasm_checked(&at_cap, "at_cap")
+            .expect("WASM exactly at the cap must be accepted");
+
+        assert_eq!(report.contract_name, "at_cap");
+    }
 
     #[test]
     fn test_gas_golfing_analyzer_basic() {

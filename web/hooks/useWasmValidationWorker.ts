@@ -8,10 +8,12 @@ import type { WasmValidationReport } from '../lib/wasmValidation';
 interface PendingJob {
   resolve: (report: WasmValidationReport) => void;
   reject: (error: Error) => void;
+  timeout: number;
 }
 
 /** How long to wait for the worker's boot handshake before giving up on it. */
 const PROBE_TIMEOUT_MS = 2000;
+const VALIDATION_TIMEOUT_MS = 10_000;
 
 /** Served as a static asset from `public/`, so no bundler config is required. */
 const WORKER_URL = '/wasm/wasmWorker.js';
@@ -46,6 +48,19 @@ export function useWasmValidationWorker(): UseWasmValidationWorker {
   const readyRef = useRef<Promise<Worker | null> | null>(null);
   const pendingRef = useRef<Map<string, PendingJob>>(new Map());
   const jobCounterRef = useRef(0);
+
+  const failWorker = useCallback((worker: Worker, error: Error) => {
+    if (workerRef.current !== worker) return;
+
+    worker.terminate();
+    workerRef.current = null;
+    readyRef.current = null;
+    pendingRef.current.forEach((job) => {
+      window.clearTimeout(job.timeout);
+      job.reject(error);
+    });
+    pendingRef.current.clear();
+  }, []);
 
   const ensureWorker = useCallback((): Promise<Worker | null> => {
     if (readyRef.current) return readyRef.current;
@@ -91,6 +106,7 @@ export function useWasmValidationWorker(): UseWasmValidationWorker {
           const job = pendingRef.current.get(data.id);
           if (!job) return;
           pendingRef.current.delete(data.id);
+          window.clearTimeout(job.timeout);
 
           if (data.type === 'result') {
             job.resolve(data.report);
@@ -100,9 +116,7 @@ export function useWasmValidationWorker(): UseWasmValidationWorker {
         });
 
         worker.addEventListener('error', (event: ErrorEvent) => {
-          const error = new Error(event.message || 'WASM worker crashed');
-          pendingRef.current.forEach((job) => job.reject(error));
-          pendingRef.current.clear();
+          failWorker(worker, new Error(event.message || 'WASM worker crashed'));
         });
 
         workerRef.current = worker;
@@ -115,13 +129,14 @@ export function useWasmValidationWorker(): UseWasmValidationWorker {
     });
 
     return readyRef.current;
-  }, []);
+  }, [failWorker]);
 
   useEffect(() => {
     const pending = pendingRef.current;
     return () => {
       workerRef.current?.terminate();
       workerRef.current = null;
+      pending.forEach((job) => window.clearTimeout(job.timeout));
       pending.clear();
     };
   }, []);
@@ -138,13 +153,20 @@ export function useWasmValidationWorker(): UseWasmValidationWorker {
       const id = `wasm-job-${jobCounterRef.current}`;
 
       return new Promise<WasmValidationReport>((resolve, reject) => {
-        pendingRef.current.set(id, { resolve, reject });
+        const timeout = window.setTimeout(() => {
+          const error = new Error(
+            'WASM validation timed out after 10 seconds. Please retry the upload.',
+          );
+          failWorker(worker, error);
+          void ensureWorker();
+        }, VALIDATION_TIMEOUT_MS);
+        pendingRef.current.set(id, { resolve, reject, timeout });
         // Transfer (not copy) the buffer so large uploads stay cheap. Safe here
         // because the worker already proved it is alive.
         worker.postMessage({ id, type: 'validate', buffer, maxBytes }, [buffer]);
       });
     },
-    [ensureWorker],
+    [ensureWorker, failWorker],
   );
 
   const isOffloaded = useCallback(() => workerRef.current !== null, []);

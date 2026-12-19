@@ -31,6 +31,15 @@ pub enum Error {
     NoPendingFeeUpdate = 13,
     Paused = 14,
     InvalidAmount = 15,
+    /// A fee or share calculation exceeded the `i128` range (issue #66).
+    ///
+    /// Reported separately from `InsufficientLiquidity` on purpose. Both are
+    /// arithmetic guards, but they mean different things operationally: an
+    /// overflow points at an oversized input or a precision mismatch in the
+    /// token, whereas insufficient liquidity points at the pool's reserves.
+    /// Collapsing them into one code makes on-chain monitoring blind to the
+    /// former, which is the case that actually needs investigating.
+    ArithmeticOverflow = 16,
 }
 
 // Events
@@ -129,6 +138,7 @@ pub struct JitPenaltyEvent {
 pub const MAX_FEE_BPS: i128 = 100;
 pub const DEFAULT_BASE_FEE_BPS: i128 = 30;
 pub const DEFAULT_FEE_TIMELOCK_LEDGERS: u32 = 120;
+pub const DEFAULT_MAX_ORACLE_AGE_LEDGERS: u32 = 30;
 pub const DEFAULT_LP_FEE_BPS: i128 = 5;
 pub const MAX_LP_FEE_BPS: i128 = 100;
 pub const MIN_HOLDING_PERIOD: u32 = 10;
@@ -148,6 +158,7 @@ pub const REWARD_PRECISION: i128 = 1_000_000_000_000;
 #[soroban_sdk::contractclient(name = "PriceOracleClient")]
 pub trait PriceOracle {
     fn latest_price(e: Env) -> i128;
+    fn last_updated_ledger(e: Env) -> u32;
 }
 
 // On-chain data types
@@ -207,6 +218,7 @@ pub enum DataKey {
     AccumulatedRewardPerShare,
     LpFeeBps,
     DepositLedger(Address),
+    MaxOracleAgeLedgers,
 }
 
 fn sqrt(x: i128) -> i128 {
@@ -245,6 +257,7 @@ fn map_guard_err(err: GuardError) -> Error {
         | GuardError::AdminNotFound
         | GuardError::InvalidThreshold => Error::Unauthorized,
         GuardError::AlreadyInitialized => Error::AlreadyInitialized,
+        GuardError::TooManyGuardians | GuardError::GuardianNotFound => Error::Unauthorized,
     }
 }
 fn require_not_paused(e: &Env, operation: u32) -> Result<(), Error> {
@@ -306,15 +319,15 @@ fn amount_out_for_in(
     }
     let in_after_fee = amount_in
         .checked_mul(10_000 - fee_bps)
-        .ok_or(Error::InsufficientLiquidity)?;
+        .ok_or(Error::ArithmeticOverflow)?;
     let numerator = in_after_fee
         .checked_mul(reserve_out)
-        .ok_or(Error::InsufficientLiquidity)?;
+        .ok_or(Error::ArithmeticOverflow)?;
     let denominator = reserve_in
         .checked_mul(10_000)
-        .ok_or(Error::InsufficientLiquidity)?
+        .ok_or(Error::ArithmeticOverflow)?
         .checked_add(in_after_fee)
-        .ok_or(Error::InsufficientLiquidity)?;
+        .ok_or(Error::ArithmeticOverflow)?;
     Ok(numerator / denominator)
 }
 
@@ -331,12 +344,12 @@ fn amount_in_for_out(
     }
     let numerator = reserve_in
         .checked_mul(amount_out)
-        .ok_or(Error::InsufficientLiquidity)?
+        .ok_or(Error::ArithmeticOverflow)?
         .checked_mul(10_000)
-        .ok_or(Error::InsufficientLiquidity)?;
+        .ok_or(Error::ArithmeticOverflow)?;
     let denominator = (reserve_out - amount_out)
         .checked_mul(10_000 - fee_bps)
-        .ok_or(Error::InsufficientLiquidity)?;
+        .ok_or(Error::ArithmeticOverflow)?;
     let quotient = numerator / denominator;
     Ok(if numerator % denominator == 0 {
         quotient
@@ -404,6 +417,20 @@ pub struct LiquidityPool;
 impl LiquidityPool {
     // Initialisation
 
+    /// Initialises the liquidity pool with two token addresses and an admin.
+    ///
+    /// Must be called exactly once. Subsequent calls return
+    /// [`Error::AlreadyInitialized`]. Sets up the [`PoolState`] with zero
+    /// reserves and the default fee, and initialises the [`EmergencyGuard`]
+    /// with `admin` as the sole guard admin at threshold 1.
+    ///
+    /// # Parameters
+    /// - `admin`   – Address that controls fee updates and emergency pauses.
+    /// - `token_a` – Address of the first Stellar asset in the pool.
+    /// - `token_b` – Address of the second Stellar asset in the pool.
+    ///
+    /// # Errors
+    /// - [`Error::AlreadyInitialized`] if the pool has already been set up.
     pub fn initialize(
         e: Env,
         admin: Address,
@@ -428,15 +455,23 @@ impl LiquidityPool {
             },
         );
         // Issue #419: initialize EmergencyGuard so all multi-sig checks have a threshold.
-        EmergencyGuard::initialize(e.clone(), vec![&e, admin], 1).map_err(map_guard_err)?;
+        EmergencyGuard::initialize(e.clone(), vec![&e, admin.clone()], 1, admin.clone())
+            .map_err(map_guard_err)?;
         Ok(())
     }
 
     // Admin accessors
 
+    /// Returns the primary admin address stored for this pool.
+    ///
+    /// Panics with "not initialized" if [`initialize`](Self::initialize) has
+    /// not yet been called.
     pub fn get_admin(e: Env) -> Address {
         load_admin(&e).expect("not initialized")
     }
+
+    /// Returns the current multi-sig threshold required for emergency guard
+    /// operations (e.g. [`emergency_pause`](Self::emergency_pause)).
     pub fn get_admin_threshold(e: Env) -> u32 {
         EmergencyGuard::get_threshold(e)
     }
@@ -447,9 +482,13 @@ impl LiquidityPool {
     pub fn guard_pause(e: Env, admin: Address, operation: u32, paused: bool) -> Result<(), Error> {
         EmergencyGuard::set_pause(e, admin, operation, paused).map_err(map_guard_err)
     }
+    /// Returns `true` if the given `operation` bitmask is currently paused.
     pub fn guard_is_paused(e: Env, operation: u32) -> bool {
         EmergencyGuard::is_paused(e, operation)
     }
+
+    /// Single-bit pause toggle — equivalent to [`guard_pause`](Self::guard_pause)
+    /// but named after the pause-operation pattern used elsewhere.
     pub fn set_operation_paused(
         e: Env,
         admin: Address,
@@ -467,26 +506,37 @@ impl LiquidityPool {
         let admin = load_admin(&e)?;
         EmergencyGuard::set_pause(e, admin, CORE_PAUSE_OPS, paused).map_err(map_guard_err)
     }
+    /// Pauses the swap operation. Only the primary admin may call this.
     pub fn pause_swaps(e: Env) -> Result<(), Error> {
         let admin = load_admin(&e)?;
         EmergencyGuard::set_pause(e, admin, PauseType::SWAP, true).map_err(map_guard_err)
     }
+
+    /// Resumes the swap operation. Only the primary admin may call this.
     pub fn resume_swaps(e: Env) -> Result<(), Error> {
         let admin = load_admin(&e)?;
         EmergencyGuard::set_pause(e, admin, PauseType::SWAP, false).map_err(map_guard_err)
     }
+
+    /// Pauses the deposit operation. Only the primary admin may call this.
     pub fn pause_deposits(e: Env) -> Result<(), Error> {
         let admin = load_admin(&e)?;
         EmergencyGuard::set_pause(e, admin, PauseType::DEPOSIT, true).map_err(map_guard_err)
     }
+
+    /// Resumes the deposit operation. Only the primary admin may call this.
     pub fn resume_deposits(e: Env) -> Result<(), Error> {
         let admin = load_admin(&e)?;
         EmergencyGuard::set_pause(e, admin, PauseType::DEPOSIT, false).map_err(map_guard_err)
     }
+
+    /// Pauses the withdrawal operation. Only the primary admin may call this.
     pub fn pause_withdrawals(e: Env) -> Result<(), Error> {
         let admin = load_admin(&e)?;
         EmergencyGuard::set_pause(e, admin, PauseType::WITHDRAW, true).map_err(map_guard_err)
     }
+
+    /// Resumes the withdrawal operation. Only the primary admin may call this.
     pub fn resume_withdrawals(e: Env) -> Result<(), Error> {
         let admin = load_admin(&e)?;
         EmergencyGuard::set_pause(e, admin, PauseType::WITHDRAW, false).map_err(map_guard_err)
@@ -495,9 +545,16 @@ impl LiquidityPool {
     pub fn emergency_pause(e: Env, approvers: Vec<Address>) -> Result<(), Error> {
         EmergencyGuard::emergency_pause(e, approvers).map_err(map_guard_err)
     }
+    /// Resumes all paused operations via multi-sig. Requires at least
+    /// `get_admin_threshold()` approvers from the guard admin set.
     pub fn resume(e: Env, approvers: Vec<Address>) -> Result<(), Error> {
         EmergencyGuard::resume(e, approvers).map_err(map_guard_err)
     }
+
+    /// Returns the bitmask of currently paused operations.
+    ///
+    /// Each bit corresponds to a [`PauseType`] constant. A set bit means that
+    /// operation is paused.
     pub fn get_pause_mask(e: Env) -> u32 {
         EmergencyGuard::get_pause_state(e)
     }
@@ -505,9 +562,15 @@ impl LiquidityPool {
     pub fn guard_unpause(e: Env, approvers: Vec<Address>) -> Result<(), Error> {
         EmergencyGuard::resume(e, approvers).map_err(map_guard_err)
     }
+    /// Returns `true` if the given `operation` bitmask is currently paused.
+    /// Alias for [`guard_is_paused`](Self::guard_is_paused).
     pub fn is_paused_op(e: Env, operation: u32) -> bool {
         EmergencyGuard::is_paused(e, operation)
     }
+
+    /// Adds `new_admin` to the emergency guard admin set.
+    ///
+    /// Requires multi-sig from at least `get_admin_threshold()` current admins.
     pub fn add_guard_admin(
         e: Env,
         approvers: Vec<Address>,
@@ -515,6 +578,11 @@ impl LiquidityPool {
     ) -> Result<(), Error> {
         EmergencyGuard::add_admin(e, approvers, new_admin).map_err(map_guard_err)
     }
+
+    /// Removes `admin` from the emergency guard admin set.
+    ///
+    /// Requires multi-sig from at least `get_admin_threshold()` current admins.
+    /// Fails if removal would drop the admin count below the threshold.
     pub fn remove_guard_admin(
         e: Env,
         approvers: Vec<Address>,
@@ -522,20 +590,41 @@ impl LiquidityPool {
     ) -> Result<(), Error> {
         EmergencyGuard::remove_admin(e, approvers, admin).map_err(map_guard_err)
     }
+
+    /// Returns the full list of current emergency guard admins.
     pub fn get_guard_admins(e: Env) -> Vec<Address> {
         EmergencyGuard::get_admins(e)
     }
+
+    /// Returns the minimum number of guard admin signatures required for
+    /// privileged multi-sig operations such as [`emergency_pause`](Self::emergency_pause).
     pub fn get_guard_threshold(e: Env) -> u32 {
         EmergencyGuard::get_threshold(e)
     }
 
     // Fee management
 
+    /// Returns the current swap fee in basis points (0–100).
+    ///
+    /// Defaults to [`DEFAULT_BASE_FEE_BPS`] if the pool has not been
+    /// initialised.
     pub fn get_fee(e: Env) -> i128 {
         load_pool(&e)
             .map(|p| p.fee_bps)
             .unwrap_or(DEFAULT_BASE_FEE_BPS)
     }
+
+    /// Sets the swap fee to `fee_bps` basis points.
+    ///
+    /// Only the primary admin may call this. Emits a [`FeeChangedEvent`].
+    ///
+    /// # Parameters
+    /// - `fee_bps` – New fee in basis points. Must be in `0..=MAX_FEE_BPS`.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidFee`] if `fee_bps` is out of range.
+    /// - [`Error::NotInitialized`] if the pool has not been set up yet.
+    /// - [`Error::Unauthorized`] if the caller is not the admin.
     pub fn set_fee(e: Env, fee_bps: i128) -> Result<(), Error> {
         if !(0..=MAX_FEE_BPS).contains(&fee_bps) {
             return Err(Error::InvalidFee);
@@ -557,6 +646,8 @@ impl LiquidityPool {
         Ok(())
     }
 
+    /// Returns the LP protocol fee in basis points charged on deposits and
+    /// withdrawals. Defaults to [`DEFAULT_LP_FEE_BPS`] if not explicitly set.
     pub fn get_lp_fee_bps(e: Env) -> i128 {
         e.storage()
             .instance()
@@ -564,6 +655,12 @@ impl LiquidityPool {
             .unwrap_or(DEFAULT_LP_FEE_BPS)
     }
 
+    /// Sets the LP protocol fee to `fee_bps` basis points.
+    ///
+    /// Only the primary admin may call this.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidFee`] if `fee_bps` is outside `0..=MAX_LP_FEE_BPS`.
     pub fn set_lp_fee_bps(e: Env, fee_bps: i128) -> Result<(), Error> {
         if !(0..=MAX_LP_FEE_BPS).contains(&fee_bps) {
             return Err(Error::InvalidFee);
@@ -574,11 +671,28 @@ impl LiquidityPool {
         Ok(())
     }
 
+    /// Attaches a price oracle and configures dynamic-fee parameters.
+    ///
+    /// When an oracle is configured, calling [`sync_fee_from_oracle`](Self::sync_fee_from_oracle)
+    /// will read the latest price, compute volatility, and schedule a fee
+    /// update via the timelock if the target fee differs from the current one.
+    /// The oracle must also report the ledger of its latest update; prices
+    /// older than `max_oracle_age_ledgers` are rejected.
+    ///
+    /// # Parameters
+    /// - `oracle`          – Contract address implementing [`PriceOracle`].
+    /// - `base_fee_bps`    – Baseline fee used when volatility is below the low threshold.
+    /// - `timelock_ledgers` – Ledgers the scheduled fee update must wait before it can be executed.
+    /// - `max_oracle_age_ledgers` – Maximum age, in ledgers, for an oracle price.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidFee`] if `base_fee_bps` is outside `0..=MAX_FEE_BPS`.
     pub fn configure_fee_oracle(
         e: Env,
         oracle: Address,
         base_fee_bps: i128,
         timelock_ledgers: u32,
+        max_oracle_age_ledgers: u32,
     ) -> Result<(), Error> {
         if !(0..=MAX_FEE_BPS).contains(&base_fee_bps) {
             return Err(Error::InvalidFee);
@@ -596,6 +710,9 @@ impl LiquidityPool {
                 timelock_ledgers,
             },
         );
+        e.storage()
+            .instance()
+            .set(&DataKey::MaxOracleAgeLedgers, &max_oracle_age_ledgers);
         Ok(())
     }
     pub fn get_last_volatility_bps(e: Env) -> i128 {
@@ -608,6 +725,10 @@ impl LiquidityPool {
     pub fn get_pending_fee_update(e: Env) -> Option<PendingFeeUpdate> {
         e.storage().instance().get(&DataKey::PendingFeeUpdate)
     }
+    /// Reads the configured oracle and schedules a fee change from its volatility.
+    ///
+    /// Returns [`Error::InvalidOraclePrice`] for non-positive, future-dated, or
+    /// stale observations.
     pub fn sync_fee_from_oracle(e: Env) -> Result<Option<PendingFeeUpdate>, Error> {
         let mut cfg: OracleConfig = e
             .storage()
@@ -615,6 +736,19 @@ impl LiquidityPool {
             .get(&DataKey::Oracle)
             .ok_or(Error::OracleNotConfigured)?;
         let oracle_client = PriceOracleClient::new(&e, &cfg.oracle);
+        let current_ledger = e.ledger().sequence();
+        let updated_ledger = oracle_client.last_updated_ledger();
+        let max_oracle_age_ledgers: u32 = e
+            .storage()
+            .instance()
+            .get(&DataKey::MaxOracleAgeLedgers)
+            .unwrap_or(DEFAULT_MAX_ORACLE_AGE_LEDGERS);
+        let Some(oracle_age) = current_ledger.checked_sub(updated_ledger) else {
+            return Err(Error::InvalidOraclePrice);
+        };
+        if oracle_age > max_oracle_age_ledgers {
+            return Err(Error::InvalidOraclePrice);
+        }
         let current_price = oracle_client.latest_price();
         if current_price <= 0 {
             return Err(Error::InvalidOraclePrice);
@@ -633,7 +767,7 @@ impl LiquidityPool {
         };
         let volatility_bps = price_delta
             .checked_mul(10_000)
-            .ok_or(Error::InvalidOraclePrice)?
+            .ok_or(Error::ArithmeticOverflow)?
             / previous_price;
         cfg.last_volatility_bps = volatility_bps;
         e.storage().instance().set(&DataKey::Oracle, &cfg);
@@ -764,6 +898,15 @@ impl LiquidityPool {
             .unwrap_or(0);
         earned.saturating_sub(claimed)
     }
+    /// Stakes `amount` LP shares from `user`'s balance, locking them to
+    /// accumulate staking rewards.
+    ///
+    /// Transfers the shares from the user's liquid balance to their staked
+    /// balance. Rewards begin accruing from the next ledger.
+    ///
+    /// # Errors
+    /// - [`Error::InsufficientBalance`] if `user` holds fewer liquid shares.
+    /// - [`Error::Paused`] if the stake operation has been paused.
     pub fn stake(e: Env, user: Address, amount: i128) -> Result<(), Error> {
         require_not_paused(&e, PauseType::STAKE)?;
         user.require_auth();
@@ -800,6 +943,15 @@ impl LiquidityPool {
         );
         Ok(())
     }
+    /// Unstakes `amount` LP shares from `user`'s staked balance back to their
+    /// liquid balance.
+    ///
+    /// Pending rewards are snapshotted before the transfer so the user does
+    /// not lose earned rewards.
+    ///
+    /// # Errors
+    /// - [`Error::InsufficientShares`] if `user`'s staked balance is below `amount`.
+    /// - [`Error::Paused`] if the stake operation has been paused.
     pub fn unstake(e: Env, user: Address, amount: i128) -> Result<(), Error> {
         require_not_paused(&e, PauseType::STAKE)?;
         user.require_auth();
@@ -836,6 +988,16 @@ impl LiquidityPool {
         );
         Ok(())
     }
+    /// Claims all pending staking rewards accumulated by `user` and transfers
+    /// them from the pool's reward reserve.
+    ///
+    /// Returns `0` immediately if no rewards have been earned yet.
+    ///
+    /// # Returns
+    /// The amount of rewards tokens transferred to `user`.
+    ///
+    /// # Errors
+    /// - [`Error::Paused`] if the claim-rewards operation has been paused.
     pub fn claim_rewards(e: Env, user: Address) -> Result<i128, Error> {
         require_not_paused(&e, PauseType::CLAIM_REWARDS)?;
         user.require_auth();
@@ -866,17 +1028,21 @@ impl LiquidityPool {
         );
         Ok(pending)
     }
+    /// Returns the amount of LP shares `user` has currently staked.
     pub fn get_staked_balance(e: Env, user: Address) -> i128 {
         e.storage()
             .persistent()
             .get(&DataKey::StakedBalance(user))
             .unwrap_or(0)
     }
+    /// Returns the unclaimed staking rewards currently owed to `user`, based
+    /// on their staked share and the global reward-per-share accumulator.
     pub fn get_pending_rewards(e: Env, user: Address) -> i128 {
         let staked_key = DataKey::StakedBalance(user.clone());
         let staked_amount: i128 = e.storage().persistent().get(&staked_key).unwrap_or(0);
         Self::calculate_pending_rewards(&e, &user, staked_amount)
     }
+    /// Returns the total number of LP shares currently staked across all users.
     pub fn get_total_staked(e: Env) -> i128 {
         e.storage()
             .instance()
@@ -886,6 +1052,29 @@ impl LiquidityPool {
 
     // Core AMM operations
 
+    /// Deposits `amount_a` of token A and `amount_b` of token B into the pool
+    /// and mints LP shares to `to`.
+    ///
+    /// On the first deposit (empty pool), shares are calculated as
+    /// `sqrt(amount_a * amount_b)`. On subsequent deposits the minimum of the
+    /// proportional share for each reserve is used, so the deposit must match
+    /// the current pool ratio to avoid leaving value behind.
+    ///
+    /// An LP protocol fee ([`get_lp_fee_bps`](Self::get_lp_fee_bps)) is
+    /// deducted from the gross shares before they are credited to `to`.
+    ///
+    /// # Parameters
+    /// - `to`       – Recipient of the newly minted shares; must authorize the call.
+    /// - `amount_a` – Amount of token A to deposit. Must be positive.
+    /// - `amount_b` – Amount of token B to deposit. Must be positive.
+    ///
+    /// # Returns
+    /// The net number of LP shares minted to `to` after the LP fee.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidAmount`] if `amount_a` or `amount_b` is ≤ 0.
+    /// - [`Error::InsufficientLiquidity`] if arithmetic overflows or gross shares round to 0.
+    /// - [`Error::Paused`] if the deposit operation has been paused.
     pub fn deposit(e: Env, to: Address, amount_a: i128, amount_b: i128) -> Result<i128, Error> {
         require_not_paused(&e, PauseType::DEPOSIT)?;
         to.require_auth();
@@ -901,16 +1090,16 @@ impl LiquidityPool {
         let gross_shares = if pool.total_shares == 0 {
             let product = amount_a
                 .checked_mul(amount_b)
-                .ok_or(Error::InsufficientLiquidity)?;
+                .ok_or(Error::ArithmeticOverflow)?;
             sqrt(product)
         } else {
             let share_a = amount_a
                 .checked_mul(pool.total_shares)
-                .ok_or(Error::InsufficientLiquidity)?
+                .ok_or(Error::ArithmeticOverflow)?
                 / pool.reserve_a;
             let share_b = amount_b
                 .checked_mul(pool.total_shares)
-                .ok_or(Error::InsufficientLiquidity)?
+                .ok_or(Error::ArithmeticOverflow)?
                 / pool.reserve_b;
             if share_a < share_b {
                 share_a
@@ -933,14 +1122,18 @@ impl LiquidityPool {
             .persistent()
             .get::<_, i128>(&user_key)
             .unwrap_or(0);
-        e.storage().persistent().set(&user_key, &(current + net_shares));
+        e.storage()
+            .persistent()
+            .set(&user_key, &(current + net_shares));
         e.storage().persistent().extend_ttl(&user_key, 100, 100);
 
         let dep_ledger_key = DataKey::DepositLedger(to.clone());
         e.storage()
             .persistent()
             .set(&dep_ledger_key, &e.ledger().sequence());
-        e.storage().persistent().extend_ttl(&dep_ledger_key, 100, 100);
+        e.storage()
+            .persistent()
+            .extend_ttl(&dep_ledger_key, 100, 100);
 
         pool.total_shares += net_shares;
         pool.reserve_a += amount_a;
@@ -973,6 +1166,28 @@ impl LiquidityPool {
         Ok(net_shares)
     }
 
+    /// Swaps tokens using the exact-output model: the caller specifies how much
+    /// they want to receive (`out`) and the maximum they are willing to pay
+    /// (`in_max`).
+    ///
+    /// Uses a constant-product AMM formula with the current pool fee. The
+    /// required input amount is computed first; if it exceeds `in_max` the
+    /// transaction is rejected to protect against slippage.
+    ///
+    /// # Parameters
+    /// - `to`     – Address sending tokens and receiving the output; must authorize.
+    /// - `buy_a`  – `true` to receive token A (paying token B); `false` for the reverse.
+    /// - `out`    – Exact amount of output token desired. Must be positive.
+    /// - `in_max` – Maximum amount of input token the caller will spend.
+    ///
+    /// # Returns
+    /// The actual amount of input token transferred from `to`.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidAmount`] if `out` ≤ 0.
+    /// - [`Error::SlippageExceeded`] if the required input exceeds `in_max`.
+    /// - [`Error::InsufficientLiquidity`] if reserves are too low.
+    /// - [`Error::Paused`] if the swap operation has been paused.
     pub fn swap(e: Env, to: Address, buy_a: bool, out: i128, in_max: i128) -> Result<i128, Error> {
         require_not_paused(&e, PauseType::SWAP)?;
         to.require_auth();
@@ -991,6 +1206,24 @@ impl LiquidityPool {
         Ok(amount_in)
     }
 
+    /// Swaps tokens using the exact-input model: the caller specifies exactly
+    /// how much they will pay (`amount_in`) and the minimum they expect to
+    /// receive (`min_amount_out`).
+    ///
+    /// # Parameters
+    /// - `to`             – Address sending tokens and receiving output; must authorize.
+    /// - `buy_a`          – `true` to receive token A (paying token B); `false` for the reverse.
+    /// - `amount_in`      – Exact amount of input token to spend. Must be positive.
+    /// - `min_amount_out` – Minimum acceptable output amount (slippage guard).
+    ///
+    /// # Returns
+    /// The actual amount of output token received by `to`.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidAmount`] if `amount_in` ≤ 0.
+    /// - [`Error::SlippageExceeded`] if the computed output is below `min_amount_out`.
+    /// - [`Error::InsufficientLiquidity`] if reserves are too low.
+    /// - [`Error::Paused`] if the swap operation has been paused.
     pub fn swap_exact_in(
         e: Env,
         to: Address,
@@ -1040,6 +1273,10 @@ impl LiquidityPool {
         )
     }
 
+    /// Returns the current token reserves as `(reserve_a, reserve_b)`.
+    ///
+    /// # Errors
+    /// - [`Error::NotInitialized`] if the pool has not been set up yet.
     pub fn get_reserves(e: Env) -> Result<(i128, i128), Error> {
         let pool = load_pool(&e)?;
         Ok((pool.reserve_a, pool.reserve_b))
@@ -1083,6 +1320,27 @@ impl LiquidityPool {
             },
         );
     }
+    /// Burns `share_amount` LP shares owned by `to` and returns the
+    /// proportional amounts of token A and token B.
+    ///
+    /// An LP protocol fee ([`get_lp_fee_bps`](Self::get_lp_fee_bps)) is
+    /// deducted from the gross output before tokens are transferred. If the
+    /// position was opened within [`MIN_HOLDING_PERIOD`] ledgers of the
+    /// current ledger, an early-withdrawal penalty is also applied.
+    ///
+    /// # Parameters
+    /// - `to`           – Owner of the shares to burn; must authorize the call.
+    /// - `share_amount` – Number of LP shares to redeem. Must be positive and
+    ///                    not exceed `to`'s current balance.
+    ///
+    /// # Returns
+    /// A tuple `(amount_a, amount_b)` — the net token amounts transferred to `to`.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidAmount`] if `share_amount` ≤ 0.
+    /// - [`Error::InsufficientShares`] if `to` holds fewer shares than requested.
+    /// - [`Error::InsufficientLiquidity`] if the pool has zero total shares.
+    /// - [`Error::Paused`] if the withdrawal operation has been paused.
     pub fn withdraw(e: Env, to: Address, share_amount: i128) -> Result<(i128, i128), Error> {
         require_not_paused(&e, PauseType::WITHDRAW)?;
         to.require_auth();
@@ -1115,14 +1373,15 @@ impl LiquidityPool {
             .get(&DataKey::DepositLedger(to.clone()))
             .unwrap_or(0);
         let current_ledger = e.ledger().sequence();
-        let (penalty_a, penalty_b) = if deposit_ledger > 0 && current_ledger < deposit_ledger + MIN_HOLDING_PERIOD {
-            (
-                (gross_amount_a * EARLY_WITHDRAWAL_PENALTY_BPS) / 10_000,
-                (gross_amount_b * EARLY_WITHDRAWAL_PENALTY_BPS) / 10_000,
-            )
-        } else {
-            (0, 0)
-        };
+        let (penalty_a, penalty_b) =
+            if deposit_ledger > 0 && current_ledger < deposit_ledger + MIN_HOLDING_PERIOD {
+                (
+                    (gross_amount_a * EARLY_WITHDRAWAL_PENALTY_BPS) / 10_000,
+                    (gross_amount_b * EARLY_WITHDRAWAL_PENALTY_BPS) / 10_000,
+                )
+            } else {
+                (0, 0)
+            };
 
         let net_amount_a = gross_amount_a - fee_a - penalty_a;
         let net_amount_b = gross_amount_b - fee_b - penalty_b;
@@ -1166,10 +1425,7 @@ impl LiquidityPool {
 
         if penalty_a > 0 || penalty_b > 0 {
             e.events().publish(
-                (
-                    String::from_str(&e, "jit_penalty"),
-                    to.clone(),
-                ),
+                (String::from_str(&e, "jit_penalty"), to.clone()),
                 JitPenaltyEvent {
                     user: to.clone(),
                     penalty_a,
@@ -1190,6 +1446,16 @@ impl LiquidityPool {
 
         Ok((net_amount_a, net_amount_b))
     }
+    /// Burns `amount` LP shares from `from`, permanently removing them from
+    /// circulation without returning any underlying tokens.
+    ///
+    /// This is distinct from [`withdraw`](Self::withdraw), which redeems
+    /// shares for tokens. `burn` is primarily used by governance or protocol
+    /// mechanics that need to destroy shares directly.
+    ///
+    /// # Errors
+    /// - [`Error::InsufficientShares`] if `from` holds fewer shares than `amount`.
+    /// - [`Error::Paused`] if the burn operation has been paused.
     pub fn burn(e: Env, from: Address, amount: i128) -> Result<(), Error> {
         require_not_paused(&e, PauseType::BURN)?;
         from.require_auth();
@@ -1237,6 +1503,14 @@ impl LiquidityPool {
     pub fn total_supply(e: Env) -> i128 {
         load_pool(&e).map(|p| p.total_shares).unwrap_or(0)
     }
+    /// Transfers `amount` LP shares from `from` to `to`.
+    ///
+    /// `from` must authorize the call. Transfers do not affect staked balances
+    /// — only liquid (unstaked) shares can be transferred.
+    ///
+    /// # Errors
+    /// - [`Error::InsufficientBalance`] if `from` holds fewer liquid shares.
+    /// - [`Error::Paused`] if the transfer operation has been paused.
     pub fn transfer(e: Env, from: Address, to: Address, amount: i128) -> Result<(), Error> {
         require_not_paused(&e, PauseType::TRANSFER)?;
         from.require_auth();
@@ -1343,11 +1617,11 @@ impl EmergencyGuardTrait for LiquidityPool {
     fn set_pause_state(env: &Env, operation: u32, paused: bool) -> Result<(), GuardError> {
         DefaultEmergencyGuard::set_pause_state(env, operation, paused)
     }
-    fn unpause(env: &Env, operation: u32) -> Result<(), GuardError> {
-        DefaultEmergencyGuard::unpause(env, operation)
+    fn unpause(env: &Env, admin: Address, operation: u32) -> Result<(), GuardError> {
+        DefaultEmergencyGuard::unpause(env, admin, operation)
     }
-    fn unpause_all(env: &Env) -> Result<(), GuardError> {
-        DefaultEmergencyGuard::unpause_all(env)
+    fn unpause_all(env: &Env, admin: Address) -> Result<(), GuardError> {
+        DefaultEmergencyGuard::unpause_all(env, admin)
     }
     fn emergency_pause_all(env: &Env, approvers: Vec<Address>) -> Result<(), GuardError> {
         DefaultEmergencyGuard::emergency_pause_all(env, approvers)
