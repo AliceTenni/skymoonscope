@@ -1,6 +1,8 @@
 #![no_std]
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, String, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String, Vec,
+};
 
 #[cfg(test)]
 mod test;
@@ -14,6 +16,9 @@ pub enum Error {
     InvalidAmount = 3,
     InsufficientBalance = 4,
     TooManyRecipients = 5,
+    /// A zero-amount entry was found at the index published in the
+    /// most recent `"zero_amount_at"` event on this contract.
+    ZeroAmount = 6,
 }
 
 /// Upper bound on recipients per batch. Oversized recipient vectors are
@@ -86,8 +91,20 @@ fn process_batch(
 
     let is_all_or_nothing = matches!(mode, ExecutionMode::AllOrNothing);
 
-    for (recipient, amount) in recipients.iter().zip(amounts.iter()) {
-        if amount <= 0 || recipient == zero_address_g || recipient == zero_address_c {
+    for (i, (recipient, amount)) in recipients.iter().zip(amounts.iter()).enumerate() {
+        // Zero amounts are unconditionally rejected regardless of mode: a
+        // zero transfer is indistinguishable from a no-op, so the entire
+        // batch is aborted atomically and the failing index is published as
+        // a "zero_amount_at" event so callers can identify which entry.
+        if amount == 0 {
+            env.events().publish(
+                (symbol_short!("zero_amt"), symbol_short!("at")),
+                i as u32,
+            );
+            return Err(Error::ZeroAmount);
+        }
+
+        if amount < 0 || recipient == zero_address_g || recipient == zero_address_c {
             if is_all_or_nothing {
                 return Err(Error::InvalidAmount);
             }
