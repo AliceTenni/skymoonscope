@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
-import { Clock, CornerDownLeft, Search, X } from 'lucide-react';
+import { Clock, CornerDownLeft, Mic, MicOff, Search, X } from 'lucide-react';
 
 import {
   buildCommandRegistry,
@@ -24,12 +24,15 @@ import {
 } from '../lib/searchHistory';
 import type { HistoryEntry } from '../lib/searchHistory';
 import { MOCK_CONTRACT_FUNCTIONS } from '../lib/sorobantypes';
+import type { ContractFunction } from '../lib/sorobantypes';
+import { useVoiceSearch } from '../lib/useVoiceSearch';
 
 /**
  * Custom event fired when a non-navigation command is picked, so pages can
  * react without the modal needing to know about their internal state.
  */
 export const SEARCH_COMMAND_EVENT = 'sky-moon-scope:search-command';
+export const SEARCH_FUNCTIONS_EVENT = 'sky-moon-scope:search-functions';
 
 /**
  * App-wide quick search overlay.
@@ -51,6 +54,10 @@ export function GlobalSearchModal() {
   const [query, setQuery] = useState('');
   const [highlight, setHighlight] = useState(0);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [contractFunctions, setContractFunctions] = useState<ContractFunction[]>(
+    MOCK_CONTRACT_FUNCTIONS,
+  );
+  const [commands, setCommands] = useState(() => buildCommandRegistry());
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
@@ -61,12 +68,37 @@ export function GlobalSearchModal() {
     }
   }, [open]);
 
-  const commands = useMemo(
-    () => buildCommandRegistry({ functions: contractFunctions }),
-    // Rebuild whenever the loaded contract's function list changes, so a new
-    // upload is reflected in the search index without a page reload.
-    [contractFunctions],
-  );
+  useEffect(() => {
+    const handleFunctionsChanged = (event: Event) => {
+      const { functions } = (event as CustomEvent<{ functions: ContractFunction[] }>).detail;
+      setContractFunctions(functions);
+    };
+    window.addEventListener(SEARCH_FUNCTIONS_EVENT, handleFunctionsChanged);
+    return () => window.removeEventListener(SEARCH_FUNCTIONS_EVENT, handleFunctionsChanged);
+  }, []);
+
+  useEffect(() => {
+    let idleCallbackId: number | undefined;
+    let timeoutId: number | undefined;
+    const buildIndex = () => {
+      setCommands(buildCommandRegistry({ functions: contractFunctions }));
+    };
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (callback: () => void) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (idleWindow.requestIdleCallback) {
+      idleCallbackId = idleWindow.requestIdleCallback(buildIndex);
+    } else {
+      timeoutId = window.setTimeout(buildIndex, 0);
+    }
+
+    return () => {
+      if (idleCallbackId !== undefined) idleWindow.cancelIdleCallback?.(idleCallbackId);
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+    };
+  }, [contractFunctions]);
 
   /**
    * When the query is empty show recently visited commands (history).
@@ -79,6 +111,7 @@ export function GlobalSearchModal() {
     }
     return filterCommands(commands, query);
   }, [commands, query, history]);
+  const groups = useMemo(() => groupResultsByCategory(results), [results]);
 
   const isShowingHistory = query.trim() === '' && history.length > 0;
 

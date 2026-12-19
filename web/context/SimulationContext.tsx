@@ -18,7 +18,7 @@ import { resolveMockResult } from '../lib/mockContractConfig';
 import { DEFAULT_TRANSACTION_FILTER, type TransactionFilter } from '../lib/transactionFilters';
 import type { GasGolfingSuggestion } from '../lib/gasGolfingSort';
 import type { NavTab } from '../components/HeaderNav';
-import { SEARCH_COMMAND_EVENT } from '../components/GlobalSearchModal';
+import { SEARCH_COMMAND_EVENT, SEARCH_FUNCTIONS_EVENT } from '../components/GlobalSearchModal';
 import { extractFunctionNamesFromWasm } from '../lib/wasmFunctionExtractor';
 
 const VALID_TABS: NavTab[] = ["explorer", "schema", "history", "transactions", "analytics"];
@@ -95,6 +95,13 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
   const [contractFunctions, setContractFunctions] = useState<ContractFunction[]>(
     MOCK_CONTRACT_CONFIG.functions
   );
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent(SEARCH_FUNCTIONS_EVENT, {
+        detail: { functions: contractFunctions },
+      }),
+    );
+  }, [contractFunctions]);
   const [currentResult, setCurrentResult] = useState<InvocationResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [wasmFile, setWasmFile] = useState<File | null>(null);
