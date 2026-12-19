@@ -3,7 +3,7 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::{testutils::Address as _, vec, Address, Env, String};
+use soroban_sdk::{testutils::Address as _, vec, Address, Env, String, TryIntoVal};
 use token_contract::{Token, TokenClient};
 
 fn setup() -> (Env, Address, Address, Address, Address) {
@@ -365,6 +365,115 @@ fn quote_matches_partial_execution_plan() {
     assert_eq!(
         quote.get(1).unwrap().failure,
         TransferFailure::InsufficientBalance
+    );
+}
+
+#[test]
+fn zero_amount_in_all_or_nothing_aborts_entire_batch() {
+    let (env, batch_id, token_id, sender, recipient_a) = setup();
+    let batch = BatchTransferClient::new(&env, &batch_id);
+    let token = TokenClient::new(&env, &token_id);
+    let recipient_b = Address::generate(&env);
+
+    // Entry at index 1 has a zero amount.
+    let recipients = vec![&env, recipient_a.clone(), recipient_b.clone()];
+    let amounts = vec![&env, 100i128, 0i128];
+
+    let err = batch.try_execute(
+        &token_id,
+        &sender,
+        &recipients,
+        &amounts,
+        &ExecutionMode::AllOrNothing,
+    );
+
+    assert_eq!(err, Err(Ok(Error::ZeroAmount)));
+    // Atomicity: no balances should have changed.
+    assert_eq!(token.balance(&sender), 1_000);
+    assert_eq!(token.balance(&recipient_a), 0);
+    assert_eq!(token.balance(&recipient_b), 0);
+
+    // The failing index (1) must appear as the data payload of a "zero_amt" event.
+    assert!(
+        env.events().all().iter().any(|(_, _, data)| {
+            let index: Result<u32, _> = data.clone().try_into_val(&env);
+            index == Ok(1u32)
+        }),
+        "expected a zero_amount_at event with index 1"
+    );
+}
+
+#[test]
+fn zero_amount_aborts_even_in_partial_mode() {
+    let (env, batch_id, token_id, sender, recipient_a) = setup();
+    let batch = BatchTransferClient::new(&env, &batch_id);
+    let token = TokenClient::new(&env, &token_id);
+    let recipient_b = Address::generate(&env);
+
+    // Zero at index 0 — before any valid entry.
+    let recipients = vec![&env, recipient_a.clone(), recipient_b.clone()];
+    let amounts = vec![&env, 0i128, 100i128];
+
+    let err = batch.try_execute(
+        &token_id,
+        &sender,
+        &recipients,
+        &amounts,
+        &ExecutionMode::Partial,
+    );
+
+    assert_eq!(err, Err(Ok(Error::ZeroAmount)));
+    assert_eq!(token.balance(&sender), 1_000);
+    assert_eq!(token.balance(&recipient_a), 0);
+    assert_eq!(token.balance(&recipient_b), 0);
+
+    assert!(
+        env.events().all().iter().any(|(_, _, data)| {
+            let index: Result<u32, _> = data.clone().try_into_val(&env);
+            index == Ok(0u32)
+        }),
+        "expected a zero_amount_at event with index 0"
+    );
+}
+
+#[test]
+fn zero_amount_at_last_entry_reports_correct_index() {
+    let (env, batch_id, token_id, sender, recipient_a) = setup();
+    let batch = BatchTransferClient::new(&env, &batch_id);
+    let token = TokenClient::new(&env, &token_id);
+    let recipient_b = Address::generate(&env);
+    let recipient_c = Address::generate(&env);
+
+    // Zero is the third entry (index 2).
+    let recipients = vec![
+        &env,
+        recipient_a.clone(),
+        recipient_b.clone(),
+        recipient_c.clone(),
+    ];
+    let amounts = vec![&env, 100i128, 200i128, 0i128];
+
+    let err = batch.try_execute(
+        &token_id,
+        &sender,
+        &recipients,
+        &amounts,
+        &ExecutionMode::AllOrNothing,
+    );
+
+    assert_eq!(err, Err(Ok(Error::ZeroAmount)));
+    // No transfers should have executed.
+    assert_eq!(token.balance(&sender), 1_000);
+    assert_eq!(token.balance(&recipient_a), 0);
+    assert_eq!(token.balance(&recipient_b), 0);
+    assert_eq!(token.balance(&recipient_c), 0);
+
+    assert!(
+        env.events().all().iter().any(|(_, _, data)| {
+            let index: Result<u32, _> = data.clone().try_into_val(&env);
+            index == Ok(2u32)
+        }),
+        "expected a zero_amount_at event with index 2"
     );
 }
 

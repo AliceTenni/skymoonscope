@@ -1,8 +1,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, IntoVal,
-    String, Symbol, Val, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String, Vec,
 };
 
 #[cfg(test)]
@@ -17,31 +16,9 @@ pub enum Error {
     InvalidAmount = 3,
     InsufficientBalance = 4,
     TooManyRecipients = 5,
-    /// A transfer was rejected by the token contract itself.
-    ///
-    /// In `AllOrNothing` mode this aborts the whole call, which reverts every
-    /// transfer already performed in this batch.
-    TransferFailed = 6,
-}
-
-/// Aggregate outcome of a batch, returned by `execute_batch`.
-///
-/// A caller that needs to know "did my whole batch land?" reads `failed == 0`
-/// rather than inspecting every entry, and `total_transferred` gives the amount
-/// that actually moved.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BatchResult {
-    /// Number of entries submitted.
-    pub total: u32,
-    /// Entries that transferred.
-    pub succeeded: u32,
-    /// Entries that did not transfer.
-    pub failed: u32,
-    /// Total amount transferred.
-    pub total_transferred: i128,
-    /// Per-entry detail, in submission order.
-    pub results: Vec<TransferResult>,
+    /// A zero-amount entry was found at the index published in the
+    /// most recent `"zero_amount_at"` event on this contract.
+    ZeroAmount = 6,
 }
 
 /// Upper bound on recipients per batch. Oversized recipient vectors are
@@ -132,11 +109,20 @@ fn plan_and_execute(
     let (zero_g, zero_c) = burn_addresses(env);
     let is_all_or_nothing = matches!(mode, ExecutionMode::AllOrNothing);
 
-    // ── Phase 1: plan ───────────────────────────────────────────────────────
-    // Nothing is transferred here, so an `Err` below leaves the ledger untouched.
-    let mut plan: Vec<TransferResult> = Vec::new(env);
-    for (recipient, amount) in recipients.iter().zip(amounts.iter()) {
-        if amount <= 0 || recipient == zero_g || recipient == zero_c {
+    for (i, (recipient, amount)) in recipients.iter().zip(amounts.iter()).enumerate() {
+        // Zero amounts are unconditionally rejected regardless of mode: a
+        // zero transfer is indistinguishable from a no-op, so the entire
+        // batch is aborted atomically and the failing index is published as
+        // a "zero_amount_at" event so callers can identify which entry.
+        if amount == 0 {
+            env.events().publish(
+                (symbol_short!("zero_amt"), symbol_short!("at")),
+                i as u32,
+            );
+            return Err(Error::ZeroAmount);
+        }
+
+        if amount < 0 || recipient == zero_address_g || recipient == zero_address_c {
             if is_all_or_nothing {
                 return Err(Error::InvalidAmount);
             }
