@@ -1,5 +1,6 @@
 use crate::errors::AppError;
-use axum::{extract::Request, http::header, middleware::Next, response::Response, Extension, Json};
+use crate::ws::SimulationBus;
+use axum::{extract::{Request, State}, http::header, middleware::Next, response::Response, Extension, Json};
 use base64::{
     engine::general_purpose::STANDARD as BASE64,
     engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL, Engine,
@@ -482,6 +483,7 @@ pub async fn verify_handler(
     tag = "Auth"
 )]
 pub async fn emergency_pause_handler(
+    State(app_state): State<Arc<crate::AppState>>,
     Extension(state): Extension<Arc<AuthState>>,
     Json(payload): Json<EmergencyPauseRequest>,
 ) -> Result<Json<EmergencyPauseResponse>, AppError> {
@@ -492,6 +494,14 @@ pub async fn emergency_pause_handler(
     } else {
         "Message verification has been RESUMED".to_string()
     };
+
+    // Emit protocol event for monitoring dashboards
+    let event = if payload.paused {
+        SimulationBus::protocol_paused("admin-service")
+    } else {
+        SimulationBus::protocol_resumed("admin-service")
+    };
+    app_state.simulation_bus.publish(event);
 
     Ok(Json(EmergencyPauseResponse {
         paused: payload.paused,

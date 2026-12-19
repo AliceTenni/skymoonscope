@@ -112,6 +112,20 @@ pub struct FailedPayload {
     pub error_type: String,
 }
 
+/// Emitted when the protocol is paused for maintenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtocolPausedPayload {
+    /// User or system that initiated the pause (e.g., "admin-service", "automation").
+    pub initiator: String,
+}
+
+/// Emitted when the protocol is resumed from a pause.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtocolResumedPayload {
+    /// User or system that initiated the resume (e.g., "admin-service", "automation").
+    pub initiator: String,
+}
+
 /// All events that can be published on the [`SimulationBus`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -141,17 +155,27 @@ pub enum SimulationEvent {
         data: FailedPayload,
         timestamp: DateTime<Utc>,
     },
+    ProtocolPaused {
+        data: ProtocolPausedPayload,
+        timestamp: DateTime<Utc>,
+    },
+    ProtocolResumed {
+        data: ProtocolResumedPayload,
+        timestamp: DateTime<Utc>,
+    },
 }
 
 impl SimulationEvent {
-    /// Returns the `job_id` string embedded in every event variant.
-    pub fn job_id(&self) -> &str {
+    /// Returns the `job_id` string embedded in job-related event variants.
+    /// Returns `None` for protocol-level events that don't belong to a specific job.
+    pub fn job_id(&self) -> Option<&str> {
         match self {
-            Self::Progress { job_id, .. } => job_id,
-            Self::ProviderFailover { job_id, .. } => job_id,
-            Self::ConsensusCheck { job_id, .. } => job_id,
-            Self::Completed { job_id, .. } => job_id,
-            Self::Failed { job_id, .. } => job_id,
+            Self::Progress { job_id, .. } => Some(job_id),
+            Self::ProviderFailover { job_id, .. } => Some(job_id),
+            Self::ConsensusCheck { job_id, .. } => Some(job_id),
+            Self::Completed { job_id, .. } => Some(job_id),
+            Self::Failed { job_id, .. } => Some(job_id),
+            Self::ProtocolPaused { .. } | Self::ProtocolResumed { .. } => None,
         }
     }
 
@@ -282,6 +306,24 @@ impl SimulationBus {
             timestamp: Utc::now(),
         }
     }
+
+    pub fn protocol_paused(initiator: impl Into<String>) -> SimulationEvent {
+        SimulationEvent::ProtocolPaused {
+            data: ProtocolPausedPayload {
+                initiator: initiator.into(),
+            },
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn protocol_resumed(initiator: impl Into<String>) -> SimulationEvent {
+        SimulationEvent::ProtocolResumed {
+            data: ProtocolResumedPayload {
+                initiator: initiator.into(),
+            },
+            timestamp: Utc::now(),
+        }
+    }
 }
 
 impl Default for SimulationBus {
@@ -347,7 +389,7 @@ async fn handle_socket(mut socket: WebSocket, job_id: String, state: Arc<crate::
                         let _dispatch_guard = dispatch_span.enter();
                         let event = message.payload;
                         // Only forward events belonging to the requested job
-                        if event.job_id() != job_id {
+                        if event.job_id().map_or(true, |id| id != job_id) {
                             continue;
                         }
 
@@ -542,6 +584,76 @@ mod tests {
         // Slow consumer receives Lagged error when buffer capacity is exceeded
         let res = rx.recv().await;
         assert!(matches!(res, Err(broadcast::error::RecvError::Lagged(_))));
+    }
+
+    #[tokio::test]
+    async fn protocol_paused_event_emits_with_initiator() {
+        let bus = SimulationBus::new();
+        let mut rx = bus.subscribe();
+
+        let event = SimulationBus::protocol_paused("admin-service");
+        bus.publish(event);
+
+        let received = rx.recv().await.expect("should receive event");
+        // Protocol events don't have job_ids
+        assert_eq!(received.payload.job_id(), None);
+
+        if let SimulationEvent::ProtocolPaused { data, timestamp } = received.payload {
+            assert_eq!(data.initiator, "admin-service");
+            // Verify timestamp is recent (within last minute)
+            assert!(timestamp.elapsed().map_or(true, |d| d.num_seconds() < 60));
+        } else {
+            panic!("expected protocol_paused event");
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_resumed_event_emits_with_initiator() {
+        let bus = SimulationBus::new();
+        let mut rx = bus.subscribe();
+
+        let event = SimulationBus::protocol_resumed("automation-system");
+        bus.publish(event);
+
+        let received = rx.recv().await.expect("should receive event");
+        assert_eq!(received.payload.job_id(), None);
+
+        if let SimulationEvent::ProtocolResumed { data, timestamp } = received.payload {
+            assert_eq!(data.initiator, "automation-system");
+            assert!(timestamp.elapsed().map_or(true, |d| d.num_seconds() < 60));
+        } else {
+            panic!("expected protocol_resumed event");
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_events_serialize_correctly() {
+        let pause_event = SimulationBus::protocol_paused("admin-service");
+        let json = serde_json::to_string(&pause_event).expect("serialise pause");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse pause");
+        assert_eq!(parsed["event"], "protocol_paused");
+        assert_eq!(parsed["data"]["initiator"], "admin-service");
+        assert!(parsed["timestamp"].is_string());
+
+        let resume_event = SimulationBus::protocol_resumed("automation");
+        let json = serde_json::to_string(&resume_event).expect("serialise resume");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse resume");
+        assert_eq!(parsed["event"], "protocol_resumed");
+        assert_eq!(parsed["data"]["initiator"], "automation");
+    }
+
+    #[tokio::test]
+    async fn job_id_method_returns_none_for_protocol_events() {
+        let fake_id = JobId::new();
+
+        let progress = SimulationBus::progress(&fake_id, 50, "running");
+        assert_eq!(progress.job_id(), Some(fake_id.to_string().as_str()));
+
+        let paused = SimulationBus::protocol_paused("admin");
+        assert_eq!(paused.job_id(), None);
+
+        let resumed = SimulationBus::protocol_resumed("admin");
+        assert_eq!(resumed.job_id(), None);
     }
 }
 
